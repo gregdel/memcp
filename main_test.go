@@ -9,9 +9,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"memcp/internal/resolve"
-	"memcp/internal/store"
-	"memcp/internal/vpath"
+	"github.com/gregdel/memcp/internal/resolve"
+	"github.com/gregdel/memcp/internal/store"
+	"github.com/gregdel/memcp/internal/vpath"
 )
 
 func newTestClient(t *testing.T) *mcp.ClientSession {

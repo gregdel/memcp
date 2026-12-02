@@ -1,4 +1,4 @@
-module memcp
+module github.com/gregdel/memcp
 
 go 1.25.0
 

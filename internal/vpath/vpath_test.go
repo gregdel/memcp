@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"memcp/internal/resolve"
+	"github.com/gregdel/memcp/internal/resolve"
 )
 
 func newTestResolver(t *testing.T) (*Resolver, string, string) {

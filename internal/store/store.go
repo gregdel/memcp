@@ -13,7 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"memcp/internal/vpath"
+	"github.com/gregdel/memcp/internal/vpath"
 )
 
 const (

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"memcp/internal/resolve"
-	"memcp/internal/vpath"
+	"github.com/gregdel/memcp/internal/resolve"
+	"github.com/gregdel/memcp/internal/vpath"
 )
 
 func newStore(t *testing.T) (*Store, *vpath.Resolver, string) {
