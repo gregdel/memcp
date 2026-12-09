@@ -25,7 +25,7 @@ func newTestClient(t *testing.T) *mcp.ClientSession {
 		ProjectKey:  resolve.Encode(projectRoot),
 	}
 	st := store.New(r)
-	srv := newServer(projectRoot, memoryHandler(st), todoHandler(st))
+	srv := newServer(projectRoot, memoryHandler(st), todoHandler(st), otherProjectHandler(root))
 
 	ctx := context.Background()
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -97,8 +97,8 @@ func TestServerInstructionsAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(list.Tools) != 2 {
-		t.Fatalf("got %d tools, want 2", len(list.Tools))
+	if len(list.Tools) != 3 {
+		t.Fatalf("got %d tools, want 3", len(list.Tools))
 	}
 	tools := make(map[string]*mcp.Tool)
 	for _, tool := range list.Tools {
@@ -107,6 +107,8 @@ func TestServerInstructionsAndTools(t *testing.T) {
 	checkToolSchema(t, tools["memory"], "memory", toolDescription,
 		[]string{"view", "create", "str_replace", "insert", "delete", "rename"})
 	checkToolSchema(t, tools["todo"], "todo", todoDescription, []string{"list", "add", "update", "remove"})
+	checkToolSchema(t, tools["other_project"], "other_project", otherProjectDescription,
+		[]string{"view", "create", "str_replace", "insert", "delete", "rename", "list", "add", "update", "remove", "projects"})
 }
 
 func checkToolSchema(t *testing.T, tool *mcp.Tool, name, description string, wantEnum []string) {
@@ -388,6 +390,65 @@ func TestTodoToolErrors(t *testing.T) {
 		{map[string]any{"command": "remove", "id": "abcd"}, "Error: no todo with id abcd in /memories/project/todo.md"},
 	} {
 		res := callNamedTool(t, cs, "todo", tc.args)
+		if got := resultText(t, res); !res.IsError || got != tc.want {
+			t.Errorf("call %v = %q (isError %t), want %q (isError true)", tc.args, got, res.IsError, tc.want)
+		}
+	}
+}
+
+func TestOtherProjectTool(t *testing.T) {
+	cs := newTestClient(t)
+	call := func(args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		return callNamedTool(t, cs, "other_project", args)
+	}
+	ok := func(args map[string]any) string {
+		t.Helper()
+		res := call(args)
+		if res.IsError {
+			t.Fatalf("%v failed: %s", args, resultText(t, res))
+		}
+		return resultText(t, res)
+	}
+	const other = "/work/other"
+
+	if got := ok(map[string]any{"command": "projects"}); got != "No projects in the store." {
+		t.Fatalf("projects = %q", got)
+	}
+	added := ok(map[string]any{"command": "add", "project": other, "text": "from elsewhere"})
+	if !strings.HasPrefix(added, "Added ") {
+		t.Fatalf("add = %q", added)
+	}
+	ok(map[string]any{"command": "create", "project": other, "path": "/memories/project/plan.md", "file_text": "plan\n"})
+	callTool(t, cs, map[string]any{"command": "create", "path": "/memories/project/own.md", "file_text": "own\n"})
+	if got, want := ok(map[string]any{"command": "projects"}), "Projects in the store:\n/work/other\n/work/proj"; got != want {
+		t.Fatalf("projects = %q, want %q", got, want)
+	}
+
+	// The other project's items are not visible from the current project.
+	if got := resultText(t, callNamedTool(t, cs, "todo", map[string]any{"command": "list"})); strings.Contains(got, "from elsewhere") {
+		t.Fatalf("current project sees the other project's todo: %q", got)
+	}
+	if got := ok(map[string]any{"command": "list", "project": other}); !strings.Contains(got, "from elsewhere") {
+		t.Fatalf("list = %q", got)
+	}
+	if got := ok(map[string]any{"command": "view", "project": other, "path": "/memories/project"}); !strings.Contains(got, "/memories/project/plan.md") || strings.Contains(got, "own.md") {
+		t.Fatalf("view = %q", got)
+	}
+
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"command": "list"}, "Error: missing required parameter `project` for command list"},
+		{map[string]any{"command": "list", "project": "rel/path"}, "Error: project must be a clean absolute path, got rel/path"},
+		{map[string]any{"command": "list", "project": "/a/../b"}, "Error: project must be a clean absolute path, got /a/../b"},
+		{map[string]any{"command": "list", "project": other, "scope": "global"}, "Error: scope is not available here; todo commands use the other project's list"},
+		{map[string]any{"command": "view", "project": other, "path": "/memories/global"}, "Error: only /memories/project paths are available here, got /memories/global"},
+		{map[string]any{"command": "view", "project": other, "path": "/memories"}, "Error: only /memories/project paths are available here, got /memories"},
+		{map[string]any{"command": "rename", "project": other, "old_path": "/memories/project/plan.md", "new_path": "/memories/global/plan.md"}, "Error: only /memories/project paths are available here, got /memories/global/plan.md"},
+	} {
+		res := call(tc.args)
 		if got := resultText(t, res); !res.IsError || got != tc.want {
 			t.Errorf("call %v = %q (isError %t), want %q (isError true)", tc.args, got, res.IsError, tc.want)
 		}

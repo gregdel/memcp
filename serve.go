@@ -103,7 +103,7 @@ func newHTTPHandler(root string, set *tokens.Set, logger *log.Logger) http.Handl
 			r2.ProjectKey = resolve.Encode(projectRoot)
 		}
 		st := store.New(r2)
-		return newServer(projectRoot, memoryHandler(st), todoHandler(st))
+		return newServer(projectRoot, memoryHandler(st), todoHandler(st), otherProjectHandler(root))
 	}
 	mcpHandler := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true})
 

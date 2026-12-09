@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -37,6 +38,14 @@ const todoDescription = "Persistent todo lists shared across sessions and agents
 	"Use it for follow-ups that must survive this session, not for step-by-step tracking within a session. " +
 	"List project todos when resuming work; mark an item done only after it is verified; remove obsolete items. " +
 	"Items are addressed by the id shown by list (e.g. a3f2). Commands: list, add, update, remove."
+
+const otherProjectDescription = "Memory and todos of another project. Use it only when the user explicitly asks you to " +
+	"read or change another project's memory or todos; never on your own initiative. " +
+	"`project` is the absolute path of that project's git root (as `projects` lists it, or as the user gives it; " +
+	"a new path starts an empty project memory). Within it, `/memories/project/` and the todo commands refer to that " +
+	"project, exactly as the `memory` and `todo` tools do for the current one; `/memories/global` is not available here. " +
+	"Commands: view, create, str_replace, insert, delete, rename (as `memory`); list, add, update, remove (as `todo`); " +
+	"projects (list the projects in the store, no `project` needed)."
 
 func main() {
 	if len(os.Args) > 1 {
@@ -121,7 +130,7 @@ func runStdio(args []string) int {
 		}
 		defer p.close()
 		logger.Printf("remote: %s", *remote)
-		srv = newServer(projectRoot, p.handler, p.handler)
+		srv = newServer(projectRoot, p.handler, p.handler, p.handler)
 	} else {
 		root, err := resolve.StoreRoot(os.Getenv)
 		if err != nil {
@@ -134,7 +143,7 @@ func runStdio(args []string) int {
 			ProjectRoot: projectRoot,
 			ProjectKey:  resolve.Encode(projectRoot),
 		})
-		srv = newServer(projectRoot, memoryHandler(st), todoHandler(st))
+		srv = newServer(projectRoot, memoryHandler(st), todoHandler(st), otherProjectHandler(root))
 	}
 	logger.Printf("project root: %s", projectRoot)
 
@@ -170,7 +179,7 @@ func runToken(args []string) int {
 
 // newServer builds the MCP server for one project. An empty projectRoot means a
 // session without a project: only global memory is available.
-func newServer(projectRoot string, memory, todo mcp.ToolHandler) *mcp.Server {
+func newServer(projectRoot string, memory, todo, other mcp.ToolHandler) *mcp.Server {
 	instructions := "Persistent memory shared across sessions and agents. Use the `memory` tool: " +
 		"/memories/global for things true across all projects, /memories/project for the current project (" +
 		projectRoot + ").\nUse the `todo` tool for follow-ups that must survive across sessions."
@@ -193,6 +202,11 @@ func newServer(projectRoot string, memory, todo mcp.ToolHandler) *mcp.Server {
 		Description: todoDescription,
 		InputSchema: todoInputSchema(projectRoot != ""),
 	}, todo)
+	srv.AddTool(&mcp.Tool{
+		Name:        "other_project",
+		Description: otherProjectDescription,
+		InputSchema: otherProjectInputSchema(),
+	}, other)
 	return srv
 }
 
@@ -461,6 +475,89 @@ func dispatchTodo(st *store.Store, command string, in *todoInput) (string, error
 	default:
 		return "", fmt.Errorf("Error: unknown command %s", command)
 	}
+}
+
+func otherProjectInputSchema() *jsonschema.Schema {
+	schema := memoryInputSchema()
+	schema.Properties["command"].Enum = []any{
+		"view", "create", "str_replace", "insert", "delete", "rename",
+		"list", "add", "update", "remove", "projects",
+	}
+	schema.Properties["project"] = &jsonschema.Schema{
+		Type:        "string",
+		Description: "Absolute path of the other project's git root; required except for projects",
+	}
+	for name, prop := range todoInputSchema(true).Properties {
+		if name != "command" && name != "scope" {
+			schema.Properties[name] = prop
+		}
+	}
+	return schema
+}
+
+func otherProjectHandler(root string) mcp.ToolHandler {
+	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var mem memoryInput
+		var todo todoInput
+		var target struct {
+			Project *string `json:"project"`
+		}
+		if len(req.Params.Arguments) > 0 {
+			for _, v := range []any{&mem, &todo, &target} {
+				if err := json.Unmarshal(req.Params.Arguments, v); err != nil {
+					return nil, fmt.Errorf("invalid arguments: %w", err)
+				}
+			}
+		}
+		text, err := dispatchOtherProject(root, target.Project, &mem, &todo)
+		if err != nil {
+			return toolResult(err.Error(), true), nil
+		}
+		return toolResult(text, false), nil
+	}
+}
+
+func dispatchOtherProject(root string, project *string, mem *memoryInput, todo *todoInput) (string, error) {
+	command := ""
+	if mem.Command != nil {
+		command = *mem.Command
+	}
+	if command == "projects" {
+		return store.New(&vpath.Resolver{Root: root}).Projects()
+	}
+	projectRoot, err := requiredString(project, "project", command, true)
+	if err != nil {
+		return "", err
+	}
+	if strings.ContainsRune(projectRoot, 0) || !filepath.IsAbs(projectRoot) || filepath.Clean(projectRoot) != projectRoot {
+		return "", fmt.Errorf("Error: project must be a clean absolute path, got %s", projectRoot)
+	}
+	st := store.New(&vpath.Resolver{
+		Root:        root,
+		ProjectRoot: projectRoot,
+		ProjectKey:  resolve.Encode(projectRoot),
+	})
+	switch command {
+	case "list", "add", "update", "remove":
+		if todo.Scope != nil && *todo.Scope != "project" {
+			return "", errors.New("Error: scope is not available here; todo commands use the other project's list")
+		}
+		todo.Scope = nil
+		return dispatchTodo(st, command, todo)
+	}
+	for _, p := range []*string{mem.Path, mem.OldPath, mem.NewPath} {
+		if p == nil || *p == "" {
+			continue
+		}
+		t, err := st.R.Resolve(*p)
+		if err != nil {
+			return "", err
+		}
+		if t.Scope != vpath.ScopeProject {
+			return "", fmt.Errorf("Error: only /memories/project paths are available here, got %s", *p)
+		}
+	}
+	return dispatch(st, command, mem)
 }
 
 func requiredString(value *string, name, command string, nonEmpty bool) (string, error) {
