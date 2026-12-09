@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -44,8 +45,13 @@ func newTestClient(t *testing.T) *mcp.ClientSession {
 
 func callTool(t *testing.T, cs *mcp.ClientSession, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
+	return callNamedTool(t, cs, "memory", args)
+}
+
+func callNamedTool(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
 	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      "memory",
+		Name:      name,
 		Arguments: args,
 	})
 	if err != nil {
@@ -73,7 +79,8 @@ func TestServerInstructionsAndTools(t *testing.T) {
 		t.Fatal("missing initialize result")
 	}
 	wantInstructions := "Persistent memory shared across sessions and agents. Use the `memory` tool: " +
-		"/memories/global for things true across all projects, /memories/project for the current project (/work/proj)."
+		"/memories/global for things true across all projects, /memories/project for the current project (/work/proj).\n" +
+		"Use the `todo` tool for follow-ups that must survive across sessions."
 	if init.Instructions != wantInstructions {
 		t.Fatalf("instructions = %q, want %q", init.Instructions, wantInstructions)
 	}
@@ -89,15 +96,25 @@ func TestServerInstructionsAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(list.Tools) != 1 {
-		t.Fatalf("got %d tools, want 1", len(list.Tools))
+	if len(list.Tools) != 2 {
+		t.Fatalf("got %d tools, want 2", len(list.Tools))
 	}
-	tool := list.Tools[0]
-	if tool.Name != "memory" {
-		t.Fatalf("tool name = %q, want memory", tool.Name)
+	tools := make(map[string]*mcp.Tool)
+	for _, tool := range list.Tools {
+		tools[tool.Name] = tool
 	}
-	if tool.Description != toolDescription {
-		t.Fatalf("tool description = %q, want %q", tool.Description, toolDescription)
+	checkToolSchema(t, tools["memory"], "memory", toolDescription,
+		[]string{"view", "create", "str_replace", "insert", "delete", "rename"})
+	checkToolSchema(t, tools["todo"], "todo", todoDescription, []string{"list", "add", "update", "remove"})
+}
+
+func checkToolSchema(t *testing.T, tool *mcp.Tool, name, description string, wantEnum []string) {
+	t.Helper()
+	if tool == nil || tool.Name != name {
+		t.Fatalf("missing tool %s", name)
+	}
+	if tool.Description != description {
+		t.Fatalf("%s description = %q, want %q", name, tool.Description, description)
 	}
 	if tool.OutputSchema != nil {
 		t.Fatalf("tool has an output schema: %#v", tool.OutputSchema)
@@ -130,7 +147,6 @@ func TestServerInstructionsAndTools(t *testing.T) {
 	if !ok {
 		t.Fatalf("command enum = %#v", command["enum"])
 	}
-	wantEnum := []string{"view", "create", "str_replace", "insert", "delete", "rename"}
 	if len(enum) != len(wantEnum) {
 		t.Fatalf("command enum = %#v, want %#v", enum, wantEnum)
 	}
@@ -305,6 +321,75 @@ func TestMissingFileTextAndInsertLine(t *testing.T) {
 				t.Fatalf("text = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTodoToolCommands(t *testing.T) {
+	cs := newTestClient(t)
+	call := func(args map[string]any) string {
+		t.Helper()
+		res := callNamedTool(t, cs, "todo", args)
+		if res.IsError {
+			t.Fatalf("%s failed: %s", args["command"], resultText(t, res))
+		}
+		return resultText(t, res)
+	}
+
+	added := call(map[string]any{"command": "add", "text": "follow up"})
+	match := regexp.MustCompile(`^Added ([0-9a-f]{4}) to /memories/project/todo\.md: follow up$`).FindStringSubmatch(added)
+	if match == nil {
+		t.Fatalf("add = %q", added)
+	}
+	id := match[1]
+	if got, want := call(map[string]any{"command": "update", "id": id, "done": true}), "Updated "+id+" in /memories/project/todo.md: [x] follow up"; got != want {
+		t.Fatalf("update = %q, want %q", got, want)
+	}
+	if got, want := call(map[string]any{"command": "list", "scope": "project", "all": true}), "Todos in /memories/project/todo.md (0 open, 1 done):\n"+id+" [x] follow up"; got != want {
+		t.Fatalf("list = %q, want %q", got, want)
+	}
+	if got, want := call(map[string]any{"command": "remove", "id": id}), "Removed "+id+" from /memories/project/todo.md: follow up"; got != want {
+		t.Fatalf("remove = %q, want %q", got, want)
+	}
+}
+
+func TestTodoToolCaseInsensitiveID(t *testing.T) {
+	cs := newTestClient(t)
+	res := callTool(t, cs, map[string]any{
+		"command":   "create",
+		"path":      "/memories/project/todo.md",
+		"file_text": "- [ ] before ^abcd\n",
+	})
+	if res.IsError {
+		t.Fatalf("create failed: %s", resultText(t, res))
+	}
+
+	res = callNamedTool(t, cs, "todo", map[string]any{"command": "update", "id": "ABCD", "text": "after"})
+	if got, want := resultText(t, res), "Updated abcd in /memories/project/todo.md: [ ] after"; res.IsError || got != want {
+		t.Fatalf("update = %q (isError %t), want %q", got, res.IsError, want)
+	}
+	res = callNamedTool(t, cs, "todo", map[string]any{"command": "remove", "id": "AbCd"})
+	if got, want := resultText(t, res), "Removed abcd from /memories/project/todo.md: after"; res.IsError || got != want {
+		t.Fatalf("remove = %q (isError %t), want %q", got, res.IsError, want)
+	}
+}
+
+func TestTodoToolErrors(t *testing.T) {
+	cs := newTestClient(t)
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"command": "add"}, "Error: missing required parameter `text` for command add"},
+		{map[string]any{"command": "remove"}, "Error: missing required parameter `id` for command remove"},
+		{map[string]any{"command": "update", "id": "abcd"}, "Error: missing required parameter `text or done` for command update"},
+		{map[string]any{"command": "list", "scope": "bogus"}, "Error: scope must be project or global"},
+		{map[string]any{"command": "add", "text": "  "}, "Error: todo text must be a single non-empty line"},
+		{map[string]any{"command": "remove", "id": "abcd"}, "Error: no todo with id abcd in /memories/project/todo.md"},
+	} {
+		res := callNamedTool(t, cs, "todo", tc.args)
+		if got := resultText(t, res); !res.IsError || got != tc.want {
+			t.Errorf("call %v = %q (isError %t), want %q (isError true)", tc.args, got, res.IsError, tc.want)
+		}
 	}
 }
 

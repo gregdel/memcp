@@ -31,6 +31,12 @@ const toolDescription = "Persistent file-based memory that survives across sessi
 	"`create` fails if the file exists; use `str_replace`/`insert`, or `delete` first. " +
 	"Commands: view, create, str_replace, insert, delete, rename."
 
+const todoDescription = "Persistent todo lists shared across sessions and agents, stored as markdown checklists at " +
+	"/memories/project/todo.md (default scope: this project) and /memories/global/todo.md (cross-project). " +
+	"Use it for follow-ups that must survive this session, not for step-by-step tracking within a session. " +
+	"List project todos when resuming work; mark an item done only after it is verified; remove obsolete items. " +
+	"Items are addressed by the id shown by list (e.g. a3f2). Commands: list, add, update, remove."
+
 func main() {
 	fs := flag.NewFlagSet("memcp", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -98,7 +104,7 @@ func main() {
 func newServer(st *store.Store, projectRoot string) *mcp.Server {
 	instructions := "Persistent memory shared across sessions and agents. Use the `memory` tool: " +
 		"/memories/global for things true across all projects, /memories/project for the current project (" +
-		projectRoot + ")."
+		projectRoot + ").\nUse the `todo` tool for follow-ups that must survive across sessions."
 
 	srv := mcp.NewServer(&mcp.Implementation{Name: "memcp", Version: version}, &mcp.ServerOptions{
 		Instructions: instructions,
@@ -108,6 +114,11 @@ func newServer(st *store.Store, projectRoot string) *mcp.Server {
 		Description: toolDescription,
 		InputSchema: memoryInputSchema(),
 	}, memoryHandler(st))
+	srv.AddTool(&mcp.Tool{
+		Name:        "todo",
+		Description: todoDescription,
+		InputSchema: todoInputSchema(),
+	}, todoHandler(st))
 	return srv
 }
 
@@ -267,6 +278,105 @@ func dispatch(st *store.Store, command string, in *memoryInput) (string, error) 
 			return "", err
 		}
 		return st.Rename(oldPath, newPath)
+	default:
+		return "", fmt.Errorf("Error: unknown command %s", command)
+	}
+}
+
+func todoInputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type:     "object",
+		Required: []string{"command"},
+		Properties: map[string]*jsonschema.Schema{
+			"command": {
+				Type:        "string",
+				Description: "Command to run",
+				Enum:        []any{"list", "add", "update", "remove"},
+			},
+			"scope": {
+				Type:        "string",
+				Description: "Todo list scope",
+				Enum:        []any{"project", "global"},
+				Default:     json.RawMessage(`"project"`),
+			},
+			"text": {
+				Type:        "string",
+				Description: "Todo text; required for add, optional for update",
+			},
+			"id": {
+				Type:        "string",
+				Description: "Todo id; required for update and remove",
+			},
+			"done": {
+				Type:        "boolean",
+				Description: "For update: true marks done, false reopens",
+			},
+			"all": {
+				Type:        "boolean",
+				Description: "For list: include done items",
+				Default:     json.RawMessage(`false`),
+			},
+		},
+	}
+}
+
+type todoInput struct {
+	Command *string `json:"command"`
+	Scope   *string `json:"scope"`
+	Text    *string `json:"text"`
+	ID      *string `json:"id"`
+	Done    *bool   `json:"done"`
+	All     *bool   `json:"all"`
+}
+
+func todoHandler(st *store.Store) mcp.ToolHandler {
+	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var in todoInput
+		if len(req.Params.Arguments) > 0 {
+			if err := json.Unmarshal(req.Params.Arguments, &in); err != nil {
+				return nil, fmt.Errorf("invalid arguments: %w", err)
+			}
+		}
+
+		command := ""
+		if in.Command != nil {
+			command = *in.Command
+		}
+		text, err := dispatchTodo(st, command, &in)
+		if err != nil {
+			return toolResult(err.Error(), true), nil
+		}
+		return toolResult(text, false), nil
+	}
+}
+
+func dispatchTodo(st *store.Store, command string, in *todoInput) (string, error) {
+	scope := "project"
+	if in.Scope != nil {
+		scope = *in.Scope
+	}
+	switch command {
+	case "list":
+		return st.TodoList(scope, in.All != nil && *in.All)
+	case "add":
+		text, err := requiredString(in.Text, "text", command, false)
+		if err != nil {
+			return "", err
+		}
+		return st.TodoAdd(scope, text)
+	case "update", "remove":
+		id, err := requiredString(in.ID, "id", command, true)
+		if err != nil {
+			return "", err
+		}
+		id = strings.ToLower(id)
+		if command == "remove" {
+			return st.TodoRemove(scope, id)
+		}
+		if in.Text == nil && in.Done == nil {
+			return "", missingParameter("text or done", command)
+		}
+		return st.TodoUpdate(scope, id, in.Text, in.Done)
 	default:
 		return "", fmt.Errorf("Error: unknown command %s", command)
 	}
