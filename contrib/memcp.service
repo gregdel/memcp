@@ -6,7 +6,7 @@
 #   loginctl enable-linger   # keep it running while you are logged out
 #
 # Change -listen to an address your agents can reach; keep 127.0.0.1 behind a
-# reverse proxy on the same host. Set Environment=MEMCP_DIR=... to move the store.
+# reverse proxy on the same host.
 
 [Unit]
 Description=memcp shared agent memory server
@@ -19,6 +19,18 @@ ExecStart=%h/.local/bin/memcp serve -listen 127.0.0.1:8080 -tokens %h/.config/me
 Restart=on-failure
 NoNewPrivileges=yes
 UMask=0077
+
+# The store defaults to ~/.local/share/memcp. To keep it in a folder of your
+# choice and hide the rest of your home from the server, replace /home,
+# /root and /run/user with an empty read-only tmpfs and bind back only what
+# the service needs: the binary and tokens read-only, the store writable.
+# In a user unit this implies PrivateUsers=yes, which needs unprivileged
+# user namespaces (kernel.unprivileged_userns_clone=1).
+#ProtectHome=tmpfs
+#BindReadOnlyPaths=%h/.local/bin/memcp %h/.config/memcp/tokens
+#BindPaths=/srv/memcp:%h/.local/share/memcp
+# Without user namespaces, point the server at the folder instead:
+#Environment=MEMCP_DIR=/srv/memcp
 
 [Install]
 WantedBy=default.target

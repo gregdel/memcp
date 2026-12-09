@@ -133,6 +133,8 @@ loginctl enable-linger
 
 The unit runs `~/.local/bin/memcp` and listens on `127.0.0.1:8080` with the tokens in `~/.config/memcp/tokens`. To change any of these, edit `ExecStart` with `systemctl --user edit --full memcp`. `enable-linger` keeps the server running while you are logged out.
 
+To keep the store in another folder, the unit has commented lines that bind-mount it over `~/.local/share/memcp`, visible to this service only. They also set `ProtectHome=tmpfs`, which hides the rest of your home: the binary and the token file are bound back read-only, and the store is the only writable path. In a user unit these settings imply `PrivateUsers=yes`, which needs unprivileged user namespaces. Without user namespaces, set `Environment=MEMCP_DIR=<folder>` instead. That moves the store but does not hide your home.
+
 ### Agents
 
 The proxy resolves the project locally, exactly as the stdio server does, and sends it with each request:
