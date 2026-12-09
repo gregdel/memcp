@@ -1,0 +1,24 @@
+# systemd user service for a shared memcp server.
+#
+#   install -Dm644 memcp.service ~/.config/systemd/user/memcp.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now memcp
+#   loginctl enable-linger   # keep it running while you are logged out
+#
+# Change -listen to an address your agents can reach; keep 127.0.0.1 behind a
+# reverse proxy on the same host. Set Environment=MEMCP_DIR=... to move the store.
+
+[Unit]
+Description=memcp shared agent memory server
+Documentation=https://github.com/gregdel/memcp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/memcp serve -listen 127.0.0.1:8080 -tokens %h/.config/memcp/tokens
+Restart=on-failure
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

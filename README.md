@@ -2,13 +2,24 @@
 
 A stdio MCP server exposing a single `memory` tool with `view`, `create`, `str_replace`, `insert`, `delete`, and `rename` commands over `/memories/global` and `/memories/project`, modeled on Anthropic's memory tool. Memory is stored as plain markdown files and shared by Claude Code and pi. The name is mem + MCP.
 
+## Install
+
+[Releases](https://github.com/gregdel/memcp/releases) provide static binaries for Linux and macOS on amd64 and arm64, with a `SHA256SUMS` file:
+
+```sh
+tar -xzf memcp-<version>-linux-amd64.tar.gz
+install -m755 memcp-<version>-linux-amd64/memcp ~/.local/bin/memcp
+```
+
+Pushing a `v*` tag runs the tests, builds the archives and publishes the release.
+
 ## Build
 
 ```sh
 ./build.sh
 ```
 
-This produces a static `./memcp` binary (`CGO_ENABLED=0`) with the version taken from `git describe`.
+This produces a static `./memcp` binary (`CGO_ENABLED=0`) with the version taken from `git describe`. `./build.sh <output>` writes elsewhere, and `GOOS`/`GOARCH` select another target.
 
 Link it into your path so a rebuild updates the installed binary:
 
@@ -108,6 +119,19 @@ memcp serve -listen 0.0.0.0:8080 -tokens ~/.config/memcp/tokens
 This serves stateless Streamable HTTP at `/mcp`, with the store chosen as in [Configuration](#configuration). The server speaks plain HTTP: run it on a trusted network, or put a TLS reverse proxy in front of it. A reverse proxy on the same host that forwards to `127.0.0.1` must set `Host` to the loopback address. Otherwise the SDK's DNS-rebinding protection answers 403.
 
 The project comes from the `X-Memcp-Project` header, a percent-encoded absolute path. The server only uses that path to name the project's memory directory and never looks at it on disk. A request without the header gets a session without a project: only `/memories/global` is available, and `todo` defaults to the global list.
+
+### systemd
+
+[`contrib/memcp.service`](contrib/memcp.service) runs the server as a systemd user service. It is also included in release archives.
+
+```sh
+install -Dm644 contrib/memcp.service ~/.config/systemd/user/memcp.service
+systemctl --user daemon-reload
+systemctl --user enable --now memcp
+loginctl enable-linger
+```
+
+The unit runs `~/.local/bin/memcp` and listens on `127.0.0.1:8080` with the tokens in `~/.config/memcp/tokens`. To change any of these, edit `ExecStart` with `systemctl --user edit --full memcp`. `enable-linger` keeps the server running while you are logged out.
 
 ### Agents
 
