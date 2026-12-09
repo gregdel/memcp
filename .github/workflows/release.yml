@@ -25,7 +25,7 @@ jobs:
             name=memcp-$tag-${target%/*}-${target#*/}
             mkdir "dist/$name"
             GOOS=${target%/*} GOARCH=${target#*/} ./build.sh "dist/$name/memcp"
-            cp LICENSE README.md contrib/memcp.service "dist/$name/"
+            cp LICENSE README.md contrib/memcp.service contrib/nginx.conf "dist/$name/"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           done
           cd dist && sha256sum *.tar.gz > SHA256SUMS

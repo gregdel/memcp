@@ -116,7 +116,7 @@ The server refuses a token file that group or others can access. It reads the fi
 memcp serve -listen 0.0.0.0:8080 -tokens ~/.config/memcp/tokens
 ```
 
-This serves stateless Streamable HTTP at `/mcp`, with the store chosen as in [Configuration](#configuration). The server speaks plain HTTP: run it on a trusted network, or put a TLS reverse proxy in front of it. A reverse proxy on the same host that forwards to `127.0.0.1` must set `Host` to the loopback address. Otherwise the SDK's DNS-rebinding protection answers 403.
+This serves stateless Streamable HTTP at `/mcp`, with the store chosen as in [Configuration](#configuration). The server speaks plain HTTP: run it on a trusted network, or put a TLS reverse proxy in front of it. A reverse proxy on the same host that forwards to `127.0.0.1` must set `Host` to the loopback address. Otherwise the SDK's DNS-rebinding protection answers 403. [`contrib/nginx.conf`](contrib/nginx.conf) is an nginx example that terminates TLS on port 443, keeps the upstream `Host`, and disables buffering for event streams. It is also included in release archives.
 
 The project comes from the `X-Memcp-Project` header, a percent-encoded absolute path. The server only uses that path to name the project's memory directory and never looks at it on disk. A request without the header gets a session without a project: only `/memories/global` is available, and `todo` defaults to the global list.
 
