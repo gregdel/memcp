@@ -127,10 +127,23 @@ func newHTTPHandler(root string, set *tokens.Set, logger *log.Logger) http.Handl
 	})
 
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", auth.RequireBearerToken(verifier, &auth.RequireBearerTokenOptions{
+	mux.Handle("/mcp", apiKeyHeader(auth.RequireBearerToken(verifier, &auth.RequireBearerTokenOptions{
 		AllowMissingExpiration: true,
-	})(project))
+	})(project)))
 	return mux
+}
+
+// apiKeyHeader accepts the token from an X-API-Key header, for clients such as
+// claude.ai custom connectors that cannot set Authorization. Authorization
+// wins when both are present.
+func apiKeyHeader(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if key := r.Header.Get("X-API-Key"); key != "" && r.Header.Get("Authorization") == "" {
+			r = r.Clone(r.Context())
+			r.Header.Set("Authorization", "Bearer "+key)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // parseProjectHeader decodes the project header. No header means no project.

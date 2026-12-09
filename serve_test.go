@@ -202,3 +202,30 @@ func mustOK(t *testing.T, res *mcp.CallToolResult) *mcp.CallToolResult {
 	}
 	return res
 }
+
+func TestServeAPIKeyHeader(t *testing.T) {
+	ts, _ := newTestHTTPServer(t)
+	endpoint := ts.URL + "/mcp"
+	for key, want := range map[string]int{testToken: http.StatusOK, "wrong": http.StatusUnauthorized} {
+		if got := postStatus(t, endpoint, http.Header{"X-Api-Key": {key}}); got != want {
+			t.Errorf("X-API-Key %q: status %d, want %d", key, got, want)
+		}
+	}
+	// Authorization wins over X-API-Key.
+	h := http.Header{"X-Api-Key": {testToken}, "Authorization": {"Bearer wrong"}}
+	if got := postStatus(t, endpoint, h); got != http.StatusUnauthorized {
+		t.Errorf("both headers: status %d, want 401", got)
+	}
+
+	// A full client session authenticated only with X-API-Key.
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "test"}, nil)
+	cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   endpoint,
+		HTTPClient: &http.Client{Transport: &staticHeaders{http.Header{"X-Api-Key": {testToken}}}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	mustOK(t, callTool(t, cs, map[string]any{"command": "view", "path": "/memories"}))
+}

@@ -100,7 +100,7 @@ One server can hold the store for every agent, on any machine. Agents keep a loc
 
 ### Tokens
 
-Clients authenticate with bearer tokens from a static file, one `name token` line per client. Blank lines and lines starting with `#` are ignored. The name only appears in the server's logs.
+Clients authenticate with tokens from a static file, one `name token` line per client. They send the token as `Authorization: Bearer <token>` or, if they cannot set `Authorization`, as `X-API-Key: <token>`. Blank lines and lines starting with `#` are ignored. The name only appears in the server's logs.
 
 ```sh
 umask 077
@@ -148,4 +148,4 @@ pi mcp add memcp --exposure direct --env MEMCP_TOKEN=<token> -- memcp -remote ht
 
 ### Claude apps
 
-A claude.ai custom connector, usable from the mobile apps, connects from Anthropic's cloud. It therefore needs the server reachable over public HTTPS on port 443. Add it under Customize → Connectors with the `/mcp` URL, choose API key sign-in sent as `Authorization: Bearer`, and give it its own token. It sends no project header, so it sees global memory only.
+A claude.ai custom connector, usable from the mobile apps, connects from Anthropic's cloud. It therefore needs the server reachable over public HTTPS on port 443. Add it under Customize → Connectors with the `/mcp` URL and its own token in an `X-API-Key` header, since the connector form does not accept `Authorization`. It sends no project header, so it sees global memory only.
