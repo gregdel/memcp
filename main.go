@@ -39,6 +39,14 @@ const todoDescription = "Persistent todo lists shared across sessions and agents
 	"List project todos when resuming work; mark an item done only after it is verified; remove obsolete items. " +
 	"Items are addressed by the id shown by list (e.g. a3f2). Commands: list, add, update, remove."
 
+const planDescription = "Plans saved for later, as markdown documents at /memories/project/plans/<name>.md " +
+	"(a project) or /memories/global/plans/<name>.md (no project). Use it when the user asks to save, find or resume a plan. " +
+	"`project` is the absolute path of a project's git root; omit it for the current project. " +
+	"In a session without a project, run `projects` before saving and ask the user which project the plan belongs to; " +
+	"omit `project` only if the user says it belongs to none, which saves it to global plans. " +
+	"Write a plan so that a later session in that project can act on it without this conversation. " +
+	"Delete a plan once it is done or abandoned. Commands: save, list, view, delete, projects."
+
 const otherProjectDescription = "Memory and todos of another project. Use it only when the user explicitly asks you to " +
 	"read or change another project's memory or todos; never on your own initiative. " +
 	"`project` is the absolute path of that project's git root (as `projects` lists it, or as the user gives it; " +
@@ -130,7 +138,7 @@ func runStdio(args []string) int {
 		}
 		defer p.close()
 		logger.Printf("remote: %s", *remote)
-		srv = newServer(projectRoot, p.handler, p.handler, p.handler)
+		srv = newServer(projectRoot, p.handler, p.handler, p.handler, p.handler)
 	} else {
 		root, err := resolve.StoreRoot(os.Getenv)
 		if err != nil {
@@ -143,7 +151,7 @@ func runStdio(args []string) int {
 			ProjectRoot: projectRoot,
 			ProjectKey:  resolve.Encode(projectRoot),
 		})
-		srv = newServer(projectRoot, memoryHandler(st), todoHandler(st), otherProjectHandler(root))
+		srv = newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root))
 	}
 	logger.Printf("project root: %s", projectRoot)
 
@@ -179,7 +187,7 @@ func runToken(args []string) int {
 
 // newServer builds the MCP server for one project. An empty projectRoot means a
 // session without a project: only global memory is available.
-func newServer(projectRoot string, memory, todo, other mcp.ToolHandler) *mcp.Server {
+func newServer(projectRoot string, memory, todo, plan, other mcp.ToolHandler) *mcp.Server {
 	instructions := "Persistent memory shared across sessions and agents. Use the `memory` tool: " +
 		"/memories/global for things true across all projects, /memories/project for the current project (" +
 		projectRoot + ").\nUse the `todo` tool for follow-ups that must survive across sessions."
@@ -202,6 +210,11 @@ func newServer(projectRoot string, memory, todo, other mcp.ToolHandler) *mcp.Ser
 		Description: todoDescription,
 		InputSchema: todoInputSchema(projectRoot != ""),
 	}, todo)
+	srv.AddTool(&mcp.Tool{
+		Name:        "plan",
+		Description: planDescription,
+		InputSchema: planInputSchema(),
+	}, plan)
 	srv.AddTool(&mcp.Tool{
 		Name:        "other_project",
 		Description: otherProjectDescription,
@@ -529,14 +542,10 @@ func dispatchOtherProject(root string, project *string, mem *memoryInput, todo *
 	if err != nil {
 		return "", err
 	}
-	if strings.ContainsRune(projectRoot, 0) || !filepath.IsAbs(projectRoot) || filepath.Clean(projectRoot) != projectRoot {
-		return "", fmt.Errorf("Error: project must be a clean absolute path, got %s", projectRoot)
+	st, err := projectStore(root, projectRoot)
+	if err != nil {
+		return "", err
 	}
-	st := store.New(&vpath.Resolver{
-		Root:        root,
-		ProjectRoot: projectRoot,
-		ProjectKey:  resolve.Encode(projectRoot),
-	})
 	switch command {
 	case "list", "add", "update", "remove":
 		if todo.Scope != nil && *todo.Scope != "project" {
@@ -558,6 +567,122 @@ func dispatchOtherProject(root string, project *string, mem *memoryInput, todo *
 		}
 	}
 	return dispatch(st, command, mem)
+}
+
+// projectStore returns a store for the project rooted at projectRoot, which
+// is used as given, like the project header in network mode.
+func projectStore(root, projectRoot string) (*store.Store, error) {
+	if strings.ContainsRune(projectRoot, 0) || !filepath.IsAbs(projectRoot) || filepath.Clean(projectRoot) != projectRoot {
+		return nil, fmt.Errorf("Error: project must be a clean absolute path, got %s", projectRoot)
+	}
+	return store.New(&vpath.Resolver{
+		Root:        root,
+		ProjectRoot: projectRoot,
+		ProjectKey:  resolve.Encode(projectRoot),
+	}), nil
+}
+
+func planInputSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type:     "object",
+		Required: []string{"command"},
+		Properties: map[string]*jsonschema.Schema{
+			"command": {
+				Type:        "string",
+				Description: "Command to run",
+				Enum:        []any{"save", "list", "view", "delete", "projects"},
+			},
+			"project": {
+				Type:        "string",
+				Description: "Absolute path of the project's git root; omit for the current project, or for global plans in a session without a project",
+			},
+			"name": {
+				Type:        "string",
+				Description: "Plan name, e.g. sync-rework; required for save, view and delete",
+			},
+			"text": {
+				Type:        "string",
+				Description: "Plan content in markdown, for save",
+			},
+			"overwrite": {
+				Type:        "boolean",
+				Description: "For save: replace an existing plan",
+				Default:     json.RawMessage(`false`),
+			},
+			"view_range": memoryInputSchema().Properties["view_range"],
+		},
+	}
+}
+
+type planInput struct {
+	Command   *string `json:"command"`
+	Project   *string `json:"project"`
+	Name      *string `json:"name"`
+	Text      *string `json:"text"`
+	Overwrite *bool   `json:"overwrite"`
+	ViewRange *[]int  `json:"view_range"`
+}
+
+func planHandler(st *store.Store) mcp.ToolHandler {
+	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var in planInput
+		if len(req.Params.Arguments) > 0 {
+			if err := json.Unmarshal(req.Params.Arguments, &in); err != nil {
+				return nil, fmt.Errorf("invalid arguments: %w", err)
+			}
+		}
+		text, err := dispatchPlan(st, &in)
+		if err != nil {
+			return toolResult(err.Error(), true), nil
+		}
+		return toolResult(text, false), nil
+	}
+}
+
+func dispatchPlan(st *store.Store, in *planInput) (string, error) {
+	command := ""
+	if in.Command != nil {
+		command = *in.Command
+	}
+	if command == "projects" {
+		return st.Projects()
+	}
+	scope := "project"
+	if in.Project != nil {
+		var err error
+		if st, err = projectStore(st.R.Root, *in.Project); err != nil {
+			return "", err
+		}
+	} else if !st.R.HasProject() {
+		scope = "global"
+	}
+	switch command {
+	case "list":
+		return st.PlanList(scope)
+	case "save", "view", "delete":
+	default:
+		return "", fmt.Errorf("Error: unknown command %s", command)
+	}
+	name, err := requiredString(in.Name, "name", command, true)
+	if err != nil {
+		return "", err
+	}
+	switch command {
+	case "save":
+		text, err := requiredString(in.Text, "text", command, false)
+		if err != nil {
+			return "", err
+		}
+		return st.PlanSave(scope, name, text, in.Overwrite != nil && *in.Overwrite)
+	case "view":
+		var viewRange []int
+		if in.ViewRange != nil {
+			viewRange = *in.ViewRange
+		}
+		return st.PlanView(scope, name, viewRange)
+	default:
+		return st.PlanDelete(scope, name)
+	}
 }
 
 func requiredString(value *string, name, command string, nonEmpty bool) (string, error) {

@@ -17,15 +17,19 @@ import (
 
 func newTestClient(t *testing.T) *mcp.ClientSession {
 	t.Helper()
-	root := t.TempDir()
-	projectRoot := "/work/proj"
-	r := &vpath.Resolver{
-		Root:        root,
-		ProjectRoot: projectRoot,
-		ProjectKey:  resolve.Encode(projectRoot),
+	return newTestClientFor(t, t.TempDir(), "/work/proj")
+}
+
+// newTestClientFor connects to a server on store root for projectRoot; an
+// empty projectRoot means a session without a project.
+func newTestClientFor(t *testing.T, root, projectRoot string) *mcp.ClientSession {
+	t.Helper()
+	r := &vpath.Resolver{Root: root, ProjectRoot: projectRoot}
+	if projectRoot != "" {
+		r.ProjectKey = resolve.Encode(projectRoot)
 	}
 	st := store.New(r)
-	srv := newServer(projectRoot, memoryHandler(st), todoHandler(st), otherProjectHandler(root))
+	srv := newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root))
 
 	ctx := context.Background()
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -97,8 +101,8 @@ func TestServerInstructionsAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(list.Tools) != 3 {
-		t.Fatalf("got %d tools, want 3", len(list.Tools))
+	if len(list.Tools) != 4 {
+		t.Fatalf("got %d tools, want 4", len(list.Tools))
 	}
 	tools := make(map[string]*mcp.Tool)
 	for _, tool := range list.Tools {
@@ -107,6 +111,7 @@ func TestServerInstructionsAndTools(t *testing.T) {
 	checkToolSchema(t, tools["memory"], "memory", toolDescription,
 		[]string{"view", "create", "str_replace", "insert", "delete", "rename"})
 	checkToolSchema(t, tools["todo"], "todo", todoDescription, []string{"list", "add", "update", "remove"})
+	checkToolSchema(t, tools["plan"], "plan", planDescription, []string{"save", "list", "view", "delete", "projects"})
 	checkToolSchema(t, tools["other_project"], "other_project", otherProjectDescription,
 		[]string{"view", "create", "str_replace", "insert", "delete", "rename", "list", "add", "update", "remove", "projects"})
 }
@@ -449,6 +454,82 @@ func TestOtherProjectTool(t *testing.T) {
 		{map[string]any{"command": "rename", "project": other, "old_path": "/memories/project/plan.md", "new_path": "/memories/global/plan.md"}, "Error: only /memories/project paths are available here, got /memories/global/plan.md"},
 	} {
 		res := call(tc.args)
+		if got := resultText(t, res); !res.IsError || got != tc.want {
+			t.Errorf("call %v = %q (isError %t), want %q (isError true)", tc.args, got, res.IsError, tc.want)
+		}
+	}
+}
+
+func TestPlanTool(t *testing.T) {
+	root := t.TempDir()
+	cs := newTestClientFor(t, root, "/work/proj")
+	phone := newTestClientFor(t, root, "")
+	call := func(cs *mcp.ClientSession, args map[string]any) string {
+		t.Helper()
+		res := callNamedTool(t, cs, "plan", args)
+		if res.IsError {
+			t.Fatalf("%v failed: %s", args, resultText(t, res))
+		}
+		return resultText(t, res)
+	}
+
+	if got, want := call(cs, map[string]any{"command": "list"}), "No plans in /memories/project/plans."; got != want {
+		t.Fatalf("list = %q, want %q", got, want)
+	}
+	if got, want := call(cs, map[string]any{"command": "save", "name": "rework", "text": "# Rework sync\n\nSteps\n"}), "Saved plan at /memories/project/plans/rework.md"; got != want {
+		t.Fatalf("save = %q, want %q", got, want)
+	}
+
+	// Without a project, plans go to global unless a project is named.
+	if got, want := call(phone, map[string]any{"command": "projects"}), "Projects in the store:\n/work/proj"; got != want {
+		t.Fatalf("projects = %q, want %q", got, want)
+	}
+	call(phone, map[string]any{"command": "save", "name": "idea.md", "text": "Someday\n"})
+	call(phone, map[string]any{"command": "save", "project": "/work/proj", "name": "from-phone", "text": "## Phone plan\n"})
+	if got, want := call(phone, map[string]any{"command": "list"}), "Plans in /memories/global/plans (1):\nidea\tSomeday"; got != want {
+		t.Fatalf("global list = %q, want %q", got, want)
+	}
+	if got, want := call(cs, map[string]any{"command": "list"}), "Plans in /memories/project/plans (2):\nfrom-phone\tPhone plan\nrework\tRework sync"; got != want {
+		t.Fatalf("project list = %q, want %q", got, want)
+	}
+	if got := call(cs, map[string]any{"command": "view", "name": "from-phone"}); !strings.Contains(got, "## Phone plan") {
+		t.Fatalf("view = %q", got)
+	}
+
+	res := callNamedTool(t, cs, "plan", map[string]any{"command": "save", "name": "rework", "text": "v2\n"})
+	if got, want := resultText(t, res), "Error: plan /memories/project/plans/rework.md already exists; pass overwrite: true to replace it"; !res.IsError || got != want {
+		t.Fatalf("save existing = %q (isError %t), want %q", got, res.IsError, want)
+	}
+	call(cs, map[string]any{"command": "save", "name": "rework", "text": "v2\n", "overwrite": true})
+	if got := call(cs, map[string]any{"command": "view", "name": "rework"}); !strings.Contains(got, "v2") {
+		t.Fatalf("view after overwrite = %q", got)
+	}
+	call(cs, map[string]any{"command": "save", "name": "long", "text": "one\ntwo\nthree\n"})
+	if got, want := call(cs, map[string]any{"command": "view", "name": "long", "view_range": []int{2, 2}}), "Here's the content of /memories/project/plans/long.md with line numbers:\n     2\ttwo"; got != want {
+		t.Fatalf("view range = %q, want %q", got, want)
+	}
+	callTool(t, cs, map[string]any{"command": "create", "path": "/memories/project/plans/dir.md/x.md", "file_text": "x\n"})
+	if got := call(cs, map[string]any{"command": "list"}); strings.Contains(got, "dir") {
+		t.Fatalf("list includes a directory: %q", got)
+	}
+	if got, want := call(cs, map[string]any{"command": "delete", "name": "rework"}), "Successfully deleted /memories/project/plans/rework.md"; got != want {
+		t.Fatalf("delete = %q, want %q", got, want)
+	}
+
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"command": "view"}, "Error: missing required parameter `name` for command view"},
+		{map[string]any{"command": "save", "name": "x"}, "Error: missing required parameter `text` for command save"},
+		{map[string]any{"command": "view", "name": "../x"}, `Error: invalid plan name "../x"; use letters, digits, '.', '_' and '-', e.g. sync-rework`},
+		{map[string]any{"command": "list", "project": "rel"}, "Error: project must be a clean absolute path, got rel"},
+		{map[string]any{"command": "view", "name": "gone"}, "The path /memories/project/plans/gone.md does not exist. Please provide a valid path."},
+		{map[string]any{"command": "bogus"}, "Error: unknown command bogus"},
+		{map[string]any{}, "Error: unknown command "},
+		{map[string]any{"command": "save", "name": "dir", "text": "x", "overwrite": true}, "Error: /memories/project/plans/dir.md is not a plan file"},
+	} {
+		res := callNamedTool(t, cs, "plan", tc.args)
 		if got := resultText(t, res); !res.IsError || got != tc.want {
 			t.Errorf("call %v = %q (isError %t), want %q (isError true)", tc.args, got, res.IsError, tc.want)
 		}

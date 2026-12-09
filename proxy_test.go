@@ -26,7 +26,7 @@ func connectProxy(t *testing.T, endpoint, token, projectRoot string) *mcp.Client
 		t.Fatal(err)
 	}
 	t.Cleanup(p.close)
-	srv := newServer(projectRoot, p.handler, p.handler, p.handler)
+	srv := newServer(projectRoot, p.handler, p.handler, p.handler, p.handler)
 
 	ctx := context.Background()
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
