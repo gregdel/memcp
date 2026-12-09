@@ -15,6 +15,7 @@ import (
 
 	"github.com/gregdel/memcp/internal/resolve"
 	"github.com/gregdel/memcp/internal/store"
+	"github.com/gregdel/memcp/internal/tokens"
 	"github.com/gregdel/memcp/internal/vpath"
 )
 
@@ -38,73 +39,146 @@ const todoDescription = "Persistent todo lists shared across sessions and agents
 	"Items are addressed by the id shown by list (e.g. a3f2). Commands: list, add, update, remove."
 
 func main() {
-	fs := flag.NewFlagSet("memcp", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	showVersion := fs.Bool("version", false, "print version and exit")
-	showHelp := fs.Bool("help", false, "print help and exit")
-	showHelpShort := fs.Bool("h", false, "print help and exit")
-	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "memcp: shared agent memory over MCP (environment: MEMCP_DIR, MEMCP_PROJECT)")
-		fs.PrintDefaults()
-	}
-
-	if err := fs.Parse(os.Args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "serve":
+			os.Exit(runServe(os.Args[2:]))
+		case "token":
+			os.Exit(runToken(os.Args[2:]))
 		}
-		os.Exit(2)
 	}
-	if fs.NArg() != 0 {
-		fmt.Fprintf(os.Stderr, "memcp: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
-		os.Exit(1)
-	}
-	if *showHelp || *showHelpShort {
-		fs.Usage()
-		return
-	}
-	if *showVersion {
-		fmt.Printf("memcp %s\n", version)
-		return
-	}
+	os.Exit(runStdio(os.Args[1:]))
+}
 
-	logger := log.New(os.Stderr, "memcp: ", 0)
-	fatal := func(err error) {
-		logger.Print(err)
-		os.Exit(1)
-	}
+func usage(fs *flag.FlagSet) func() {
+	return func() {
+		fmt.Fprintln(os.Stderr, `memcp: shared agent memory over MCP
 
-	root, err := resolve.StoreRoot(os.Getenv)
-	if err != nil {
-		fatal(err)
-	}
-	input, err := resolve.ProjectInput(os.Getenv, os.Getwd)
-	if err != nil {
-		fatal(err)
-	}
-	projectRoot, err := resolve.ProjectRoot(input)
-	if err != nil {
-		fatal(err)
-	}
-
-	logger.Printf("store root: %s", root)
-	logger.Printf("project root: %s", projectRoot)
-
-	r := &vpath.Resolver{
-		Root:        root,
-		ProjectRoot: projectRoot,
-		ProjectKey:  resolve.Encode(projectRoot),
-	}
-	srv := newServer(store.New(r), projectRoot)
-	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
-		logger.Printf("server: %v", err)
-		os.Exit(1)
+Usage:
+  memcp [-remote URL]                       stdio server (environment: MEMCP_DIR, MEMCP_PROJECT)
+                                            with -remote, a proxy to a shared server (MEMCP_TOKEN)
+  memcp serve -listen ADDR -tokens FILE     shared Streamable HTTP server at /mcp (MEMCP_DIR)
+  memcp token NAME                          print a new "NAME TOKEN" line for the token file`)
+		fs.PrintDefaults()
 	}
 }
 
-func newServer(st *store.Store, projectRoot string) *mcp.Server {
+// parseFlags parses args and reports whether the caller should exit, and with
+// which status.
+func parseFlags(fs *flag.FlagSet, args []string) (exit bool, status int) {
+	fs.SetOutput(os.Stderr)
+	fs.Usage = usage(fs)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return true, 0
+		}
+		return true, 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "memcp: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return true, 1
+	}
+	return false, 0
+}
+
+func runStdio(args []string) int {
+	fs := flag.NewFlagSet("memcp", flag.ContinueOnError)
+	showVersion := fs.Bool("version", false, "print version and exit")
+	showHelp := fs.Bool("help", false, "print help and exit")
+	showHelpShort := fs.Bool("h", false, "print help and exit")
+	remote := fs.String("remote", "", "forward to the shared server at this URL (e.g. https://host/mcp)")
+	if exit, status := parseFlags(fs, args); exit {
+		return status
+	}
+	if *showHelp || *showHelpShort {
+		fs.Usage()
+		return 0
+	}
+	if *showVersion {
+		fmt.Printf("memcp %s\n", version)
+		return 0
+	}
+
+	logger := log.New(os.Stderr, "memcp: ", 0)
+
+	input, err := resolve.ProjectInput(os.Getenv, os.Getwd)
+	if err != nil {
+		logger.Print(err)
+		return 1
+	}
+	projectRoot, err := resolve.ProjectRoot(input)
+	if err != nil {
+		logger.Print(err)
+		return 1
+	}
+
+	var srv *mcp.Server
+	if *remote != "" {
+		p, err := newProxy(*remote, os.Getenv("MEMCP_TOKEN"), projectRoot)
+		if err != nil {
+			logger.Print(err)
+			return 1
+		}
+		defer p.close()
+		logger.Printf("remote: %s", *remote)
+		srv = newServer(projectRoot, p.handler, p.handler)
+	} else {
+		root, err := resolve.StoreRoot(os.Getenv)
+		if err != nil {
+			logger.Print(err)
+			return 1
+		}
+		logger.Printf("store root: %s", root)
+		st := store.New(&vpath.Resolver{
+			Root:        root,
+			ProjectRoot: projectRoot,
+			ProjectKey:  resolve.Encode(projectRoot),
+		})
+		srv = newServer(projectRoot, memoryHandler(st), todoHandler(st))
+	}
+	logger.Printf("project root: %s", projectRoot)
+
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		logger.Printf("server: %v", err)
+		return 1
+	}
+	return 0
+}
+
+func runToken(args []string) int {
+	fs := flag.NewFlagSet("memcp token", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = usage(fs)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 || !tokens.ValidName(fs.Arg(0)) {
+		fmt.Fprintln(os.Stderr, "memcp: usage: memcp token NAME (NAME matches [A-Za-z0-9._-]+)")
+		return 2
+	}
+	token, err := tokens.Generate()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "memcp: %v\n", err)
+		return 1
+	}
+	fmt.Printf("%s %s\n", fs.Arg(0), token)
+	return 0
+}
+
+// newServer builds the MCP server for one project. An empty projectRoot means a
+// session without a project: only global memory is available.
+func newServer(projectRoot string, memory, todo mcp.ToolHandler) *mcp.Server {
 	instructions := "Persistent memory shared across sessions and agents. Use the `memory` tool: " +
 		"/memories/global for things true across all projects, /memories/project for the current project (" +
 		projectRoot + ").\nUse the `todo` tool for follow-ups that must survive across sessions."
+	if projectRoot == "" {
+		instructions = "Persistent memory shared across sessions and agents. This session has no project: " +
+			"use the `memory` tool with /memories/global only.\n" +
+			"Use the `todo` tool for follow-ups that must survive across sessions; its scope defaults to global."
+	}
 
 	srv := mcp.NewServer(&mcp.Implementation{Name: "memcp", Version: version}, &mcp.ServerOptions{
 		Instructions: instructions,
@@ -113,12 +187,12 @@ func newServer(st *store.Store, projectRoot string) *mcp.Server {
 		Name:        "memory",
 		Description: toolDescription,
 		InputSchema: memoryInputSchema(),
-	}, memoryHandler(st))
+	}, memory)
 	srv.AddTool(&mcp.Tool{
 		Name:        "todo",
 		Description: todoDescription,
-		InputSchema: todoInputSchema(),
-	}, todoHandler(st))
+		InputSchema: todoInputSchema(projectRoot != ""),
+	}, todo)
 	return srv
 }
 
@@ -283,7 +357,11 @@ func dispatch(st *store.Store, command string, in *memoryInput) (string, error) 
 	}
 }
 
-func todoInputSchema() *jsonschema.Schema {
+func todoInputSchema(hasProject bool) *jsonschema.Schema {
+	defaultScope := json.RawMessage(`"project"`)
+	if !hasProject {
+		defaultScope = json.RawMessage(`"global"`)
+	}
 	return &jsonschema.Schema{
 		Type:     "object",
 		Required: []string{"command"},
@@ -297,7 +375,7 @@ func todoInputSchema() *jsonschema.Schema {
 				Type:        "string",
 				Description: "Todo list scope",
 				Enum:        []any{"project", "global"},
-				Default:     json.RawMessage(`"project"`),
+				Default:     defaultScope,
 			},
 			"text": {
 				Type:        "string",
@@ -352,6 +430,9 @@ func todoHandler(st *store.Store) mcp.ToolHandler {
 
 func dispatchTodo(st *store.Store, command string, in *todoInput) (string, error) {
 	scope := "project"
+	if !st.R.HasProject() {
+		scope = "global"
+	}
 	if in.Scope != nil {
 		scope = *in.Scope
 	}

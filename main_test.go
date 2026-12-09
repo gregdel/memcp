@@ -24,7 +24,8 @@ func newTestClient(t *testing.T) *mcp.ClientSession {
 		ProjectRoot: projectRoot,
 		ProjectKey:  resolve.Encode(projectRoot),
 	}
-	srv := newServer(store.New(r), projectRoot)
+	st := store.New(r)
+	srv := newServer(projectRoot, memoryHandler(st), todoHandler(st))
 
 	ctx := context.Background()
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()

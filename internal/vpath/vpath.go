@@ -23,6 +23,9 @@ const (
 // /memories/global nor /memories/project.
 var ErrOutsideScopes = errors.New("Error: paths must be under /memories/global or /memories/project")
 
+// ErrNoProject is returned for project paths when the session has no project.
+var ErrNoProject = errors.New("Error: no project in this session; only /memories/global is available")
+
 // InvalidPath returns the standard validation error for v.
 func InvalidPath(v string) error {
 	return fmt.Errorf("Error: invalid path %s", v)
@@ -57,6 +60,12 @@ func (t Target) IsProtected() bool {
 // GlobalDir returns the real global scope directory.
 func (r *Resolver) GlobalDir() string {
 	return filepath.Join(r.Root, "global")
+}
+
+// HasProject reports whether the resolver has a project scope. Without one,
+// ProjectDir must not be used: it would name the parent of every project.
+func (r *Resolver) HasProject() bool {
+	return r.ProjectKey != ""
 }
 
 // ProjectDir returns the real project scope directory.
@@ -107,6 +116,9 @@ func (r *Resolver) Resolve(v string) (Target, error) {
 		scope = ScopeGlobal
 		scopeDir = r.GlobalDir()
 	case "project":
+		if !r.HasProject() {
+			return Target{}, ErrNoProject
+		}
 		scope = ScopeProject
 		scopeDir = r.ProjectDir()
 	default:
@@ -149,6 +161,9 @@ func (r *Resolver) Resolve(v string) (Target, error) {
 
 // CheckProject implements the collision guard from PLAN §4.5.
 func (r *Resolver) CheckProject() error {
+	if !r.HasProject() {
+		return ErrNoProject
+	}
 	pathFile := filepath.Join(r.ProjectDir(), ".path")
 	data, err := os.ReadFile(pathFile)
 	if err != nil {

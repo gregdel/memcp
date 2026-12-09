@@ -82,3 +82,44 @@ Put the same line in `~/.claude/CLAUDE.md` and pi's `AGENTS.md` (or in one file 
 ### Sandboxes
 
 Both clients start the server in the session directory, so no per-project configuration is needed. Inside a sandbox, mount the store directory read-write; otherwise writes land in the sandbox's ephemeral filesystem and are lost. Mount each project at a stable path, since the project key is the path as seen inside the sandbox.
+
+## Network mode
+
+One server can hold the store for every agent, on any machine. Agents keep a local stdio entry that forwards to it.
+
+### Tokens
+
+Clients authenticate with bearer tokens from a static file, one `name token` line per client. Blank lines and lines starting with `#` are ignored. The name only appears in the server's logs.
+
+```sh
+umask 077
+memcp token laptop >> ~/.config/memcp/tokens
+memcp token phone >> ~/.config/memcp/tokens
+```
+
+The server refuses a token file that group or others can access. It reads the file at startup, so restart it to add or revoke a token.
+
+### Server
+
+```sh
+memcp serve -listen 0.0.0.0:8080 -tokens ~/.config/memcp/tokens
+```
+
+This serves stateless Streamable HTTP at `/mcp`, with the store chosen as in [Configuration](#configuration). The server speaks plain HTTP: run it on a trusted network, or put a TLS reverse proxy in front of it. A reverse proxy on the same host that forwards to `127.0.0.1` must set `Host` to the loopback address. Otherwise the SDK's DNS-rebinding protection answers 403.
+
+The project comes from the `X-Memcp-Project` header, a percent-encoded absolute path. The server only uses that path to name the project's memory directory and never looks at it on disk. A request without the header gets a session without a project: only `/memories/global` is available, and `todo` defaults to the global list.
+
+### Agents
+
+The proxy resolves the project locally, exactly as the stdio server does, and sends it with each request:
+
+```sh
+claude mcp add --scope user -e MEMCP_TOKEN=<token> memcp -- memcp -remote http://server:8080/mcp
+pi mcp add memcp --exposure direct --env MEMCP_TOKEN=<token> -- memcp -remote http://server:8080/mcp
+```
+
+`MEMCP_DIR` is ignored with `-remote`. If a call fails because the server can't be reached, the proxy returns a tool error rather than retrying, because the call may have been applied. It reconnects on the next call.
+
+### Claude apps
+
+A claude.ai custom connector, usable from the mobile apps, connects from Anthropic's cloud. It therefore needs the server reachable over public HTTPS on port 443. Add it under Customize → Connectors with the `/mcp` URL, choose API key sign-in sent as `Authorization: Bearer`, and give it its own token. It sends no project header, so it sees global memory only.

@@ -434,18 +434,26 @@ func hasNonDirAncestor(real, scopeDir string) bool {
 // viewVirtualRoot renders /memories, including synthetic scope directories and
 // their direct children.
 func (s *Store) viewVirtualRoot(displayPath string) (string, error) {
-	entries := []listingEntry{{
-		virtual: "/memories",
-		size:    dirSize(s.R.Root),
-	}}
-
-	for _, scope := range []struct {
+	type scopeDir struct {
 		virtual string
 		real    string
-	}{
-		{"/memories/global", s.R.GlobalDir()},
-		{"/memories/project", s.R.ProjectDir()},
-	} {
+	}
+	scopes := []scopeDir{{"/memories/global", s.R.GlobalDir()}}
+	rootSize := dirSize(s.R.Root)
+	footer := fmt.Sprintf("(project root: %s)", s.R.ProjectRoot)
+	if s.R.HasProject() {
+		scopes = append(scopes, scopeDir{"/memories/project", s.R.ProjectDir()})
+	} else {
+		// The store root also holds every project: report only what is visible.
+		rootSize = dirSize(s.R.GlobalDir())
+		footer = "(no project)"
+	}
+	entries := []listingEntry{{
+		virtual: "/memories",
+		size:    rootSize,
+	}}
+
+	for _, scope := range scopes {
 		entries = append(entries, listingEntry{
 			virtual: scope.virtual,
 			size:    dirSize(scope.real),
@@ -463,7 +471,7 @@ func (s *Store) viewVirtualRoot(displayPath string) (string, error) {
 	for _, e := range entries {
 		lines = append(lines, fmt.Sprintf("%s\t%s", humanSize(e.size), e.virtual))
 	}
-	lines = append(lines, fmt.Sprintf("(project root: %s)", s.R.ProjectRoot))
+	lines = append(lines, footer)
 
 	rendered := fmt.Sprintf(dirHeader, displayPath) + "\n" + strings.Join(lines, "\n")
 	return truncate(rendered, truncateDirNote), nil

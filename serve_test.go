@@ -1,0 +1,204 @@
+package main
+
+import (
+	"context"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gregdel/memcp/internal/resolve"
+	"github.com/gregdel/memcp/internal/tokens"
+)
+
+const testToken = "test-token"
+
+// newTestHTTPServer starts the network server on a fresh store.
+func newTestHTTPServer(t *testing.T) (*httptest.Server, string) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "store")
+	tokenFile := filepath.Join(t.TempDir(), "tokens")
+	if err := os.WriteFile(tokenFile, []byte("laptop "+testToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set, err := tokens.Load(tokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(newHTTPHandler(root, set, log.New(io.Discard, "", 0)))
+	t.Cleanup(ts.Close)
+	return ts, root
+}
+
+// connectHTTP connects a client with the given token and raw project header
+// value ("" sends no header).
+func connectHTTP(t *testing.T, endpoint, token, project string) (*mcp.ClientSession, error) {
+	t.Helper()
+	header := http.Header{}
+	if token != "" {
+		header.Set("Authorization", "Bearer "+token)
+	}
+	if project != "" {
+		header.Set(projectHeader, project)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "test"}, nil)
+	cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   endpoint,
+		HTTPClient: &http.Client{Transport: &staticHeaders{header}},
+	}, nil)
+	if err == nil {
+		t.Cleanup(func() { _ = cs.Close() })
+	}
+	return cs, err
+}
+
+type staticHeaders struct{ h http.Header }
+
+func (s *staticHeaders) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	for k, v := range s.h {
+		r.Header[k] = v
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func postStatus(t *testing.T, endpoint string, header http.Header) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = header
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	return res.StatusCode
+}
+
+func TestServeRejects(t *testing.T) {
+	ts, _ := newTestHTTPServer(t)
+	endpoint := ts.URL + "/mcp"
+	auth := func(token string) http.Header {
+		return http.Header{"Authorization": {"Bearer " + token}}
+	}
+
+	if got := postStatus(t, endpoint, http.Header{}); got != http.StatusUnauthorized {
+		t.Errorf("no token: status %d", got)
+	}
+	if got := postStatus(t, endpoint, auth("wrong")); got != http.StatusUnauthorized {
+		t.Errorf("wrong token: status %d", got)
+	}
+	for _, project := range []string{"relative/path", "/a/../b", "/a/", "/a%00b", "%zz"} {
+		h := auth(testToken)
+		h.Set(projectHeader, project)
+		if got := postStatus(t, endpoint, h); got != http.StatusBadRequest {
+			t.Errorf("project %q: status %d, want 400", project, got)
+		}
+	}
+	h := auth(testToken)
+	h.Add(projectHeader, "/a")
+	h.Add(projectHeader, "/b")
+	if got := postStatus(t, endpoint, h); got != http.StatusBadRequest {
+		t.Errorf("two project headers: status %d, want 400", got)
+	}
+	if _, err := connectHTTP(t, endpoint, "wrong", ""); err == nil {
+		t.Error("client connected with a wrong token")
+	}
+}
+
+func TestServeProjects(t *testing.T) {
+	ts, root := newTestHTTPServer(t)
+	endpoint := ts.URL + "/mcp"
+	// Neither path exists on the server.
+	projA := "/nonexistent/home/u/project a"
+	projB := "/nonexistent/home/u/b"
+
+	a, err := connectHTTP(t, endpoint, testToken, url.PathEscape(projA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := connectHTTP(t, endpoint, testToken, url.PathEscape(projB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.InitializeResult().Instructions; !strings.Contains(got, "("+projA+")") {
+		t.Fatalf("instructions = %q", got)
+	}
+
+	mustOK(t, callTool(t, a, map[string]any{"command": "create", "path": "/memories/project/x.md", "file_text": "from a\n"}))
+	mustOK(t, callTool(t, a, map[string]any{"command": "create", "path": "/memories/global/g.md", "file_text": "shared\n"}))
+	mustOK(t, callNamedTool(t, a, "todo", map[string]any{"command": "add", "text": "follow up"}))
+
+	data, err := os.ReadFile(filepath.Join(root, "projects", resolve.Encode(projA), "x.md"))
+	if err != nil || string(data) != "from a\n" {
+		t.Fatalf("project file: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "projects", resolve.Encode(projA), "todo.md")); err != nil {
+		t.Fatalf("project todo: %v", err)
+	}
+
+	res := callTool(t, b, map[string]any{"command": "view", "path": "/memories/project/x.md"})
+	if !res.IsError {
+		t.Fatalf("project b sees project a: %s", resultText(t, res))
+	}
+	res = mustOK(t, callTool(t, b, map[string]any{"command": "view", "path": "/memories/global/g.md"}))
+	if !strings.Contains(resultText(t, res), "shared") {
+		t.Fatalf("global not shared: %s", resultText(t, res))
+	}
+}
+
+func TestServeNoProject(t *testing.T) {
+	ts, root := newTestHTTPServer(t)
+	endpoint := ts.URL + "/mcp"
+	withProject, err := connectHTTP(t, endpoint, testToken, "/work/proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, callTool(t, withProject, map[string]any{"command": "create", "path": "/memories/project/secret.md", "file_text": "secret\n"}))
+
+	cs, err := connectHTTP(t, endpoint, testToken, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cs.InitializeResult().Instructions; !strings.Contains(got, "no project") {
+		t.Fatalf("instructions = %q", got)
+	}
+
+	mustOK(t, callTool(t, cs, map[string]any{"command": "create", "path": "/memories/global/g.md", "file_text": "g\n"}))
+	res := mustOK(t, callTool(t, cs, map[string]any{"command": "view", "path": "/memories"}))
+	if text := resultText(t, res); strings.Contains(text, "/memories/project") || strings.Contains(text, "secret") || !strings.HasSuffix(text, "(no project)") {
+		t.Fatalf("root view: %s", text)
+	}
+	res = callTool(t, cs, map[string]any{"command": "view", "path": "/memories/project"})
+	if !res.IsError || !strings.Contains(resultText(t, res), "no project") {
+		t.Fatalf("project view: %s", resultText(t, res))
+	}
+
+	mustOK(t, callNamedTool(t, cs, "todo", map[string]any{"command": "add", "text": "phone todo"}))
+	if _, err := os.Stat(filepath.Join(root, "global", "todo.md")); err != nil {
+		t.Fatalf("todo did not default to global: %v", err)
+	}
+	res = callNamedTool(t, cs, "todo", map[string]any{"command": "list", "scope": "project"})
+	if !res.IsError {
+		t.Fatalf("project todo list succeeded: %s", resultText(t, res))
+	}
+}
+
+func mustOK(t *testing.T, res *mcp.CallToolResult) *mcp.CallToolResult {
+	t.Helper()
+	if res.IsError {
+		t.Fatalf("tool error: %s", resultText(t, res))
+	}
+	return res
+}
