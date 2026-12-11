@@ -486,10 +486,10 @@ func TestPlanTool(t *testing.T) {
 	}
 	call(phone, map[string]any{"command": "save", "name": "idea.md", "text": "Someday\n"})
 	call(phone, map[string]any{"command": "save", "project": "/work/proj", "name": "from-phone", "text": "## Phone plan\n"})
-	if got, want := call(phone, map[string]any{"command": "list"}), "Plans in /memories/global/plans (1):\nidea\tSomeday"; got != want {
+	if got, want := call(phone, map[string]any{"command": "list"}), "Plans in /memories/global/plans (1):\nidea.md\tSomeday"; got != want {
 		t.Fatalf("global list = %q, want %q", got, want)
 	}
-	if got, want := call(cs, map[string]any{"command": "list"}), "Plans in /memories/project/plans (2):\nfrom-phone\tPhone plan\nrework\tRework sync"; got != want {
+	if got, want := call(cs, map[string]any{"command": "list"}), "Plans in /memories/project/plans (2):\nfrom-phone.md\tPhone plan\nrework.md\tRework sync"; got != want {
 		t.Fatalf("project list = %q, want %q", got, want)
 	}
 	if got := call(cs, map[string]any{"command": "view", "name": "from-phone"}); !strings.Contains(got, "## Phone plan") {
@@ -528,10 +528,40 @@ func TestPlanTool(t *testing.T) {
 		{map[string]any{"command": "bogus"}, "Error: unknown command bogus"},
 		{map[string]any{}, "Error: unknown command "},
 		{map[string]any{"command": "save", "name": "dir", "text": "x", "overwrite": true}, "Error: /memories/project/plans/dir.md is not a plan file"},
+		{map[string]any{"command": "delete", "name": "dir"}, "Error: /memories/project/plans/dir.md is not a plan file"},
 	} {
 		res := callNamedTool(t, cs, "plan", tc.args)
 		if got := resultText(t, res); !res.IsError || got != tc.want {
 			t.Errorf("call %v = %q (isError %t), want %q (isError true)", tc.args, got, res.IsError, tc.want)
+		}
+	}
+	res = callTool(t, cs, map[string]any{"command": "view", "path": "/memories/project/plans/dir.md/x.md"})
+	if res.IsError {
+		t.Fatalf("plan delete did not preserve the note: %s", resultText(t, res))
+	}
+}
+
+func TestPlanListedNamesRoundTrip(t *testing.T) {
+	cs := newTestClient(t)
+	call := func(args map[string]any) string {
+		t.Helper()
+		return resultText(t, mustOK(t, callNamedTool(t, cs, "plan", args)))
+	}
+	call(map[string]any{"command": "save", "name": "sync", "text": "Original"})
+	call(map[string]any{"command": "save", "name": "sync.md.md", "text": "Separate plan"})
+	list := call(map[string]any{"command": "list"})
+	for _, row := range []string{"sync.md\tOriginal", "sync.md.md\tSeparate plan"} {
+		if !strings.Contains(list, "\n"+row) {
+			t.Fatalf("list missing %q: %s", row, list)
+		}
+	}
+	for _, row := range strings.Split(list, "\n")[1:] {
+		name, title, _ := strings.Cut(row, "\t")
+		if got := call(map[string]any{"command": "view", "name": name}); !strings.HasSuffix(got, "\t"+title) {
+			t.Fatalf("view using %q: %s", name, got)
+		}
+		if got := call(map[string]any{"command": "delete", "name": name}); !strings.HasSuffix(got, "/"+name) {
+			t.Fatalf("delete using %q: %s", name, got)
 		}
 	}
 }

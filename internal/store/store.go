@@ -117,7 +117,10 @@ func (s *Store) Create(path, fileText string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(t.Real), 0o777); err != nil {
 		return "", failed("create", path)
 	}
-	if err := writeAtomic(t.Real, []byte(fileText), 0o666); err != nil {
+	if err := createAtomic(t.Real, []byte(fileText), 0o666); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("Error: File %s already exists", path)
+		}
 		return "", failed("create", path)
 	}
 	return fmt.Sprintf("File created successfully at: %s", path), nil
@@ -398,14 +401,15 @@ func (s *Store) ensureScope(t vpath.Target) error {
 	}
 	if t.Scope == vpath.ScopeProject {
 		pathFile := filepath.Join(t.ScopeDir, ".path")
-		if _, err := os.Lstat(pathFile); err != nil {
-			if !os.IsNotExist(err) {
+		if _, err := os.Lstat(pathFile); errors.Is(err, os.ErrNotExist) {
+			if err := createAtomic(pathFile, []byte(s.R.ProjectRoot+"\n"), 0o600); err != nil && !errors.Is(err, os.ErrExist) {
 				return err
 			}
-			if err := writeAtomic(pathFile, []byte(s.R.ProjectRoot+"\n"), 0o600); err != nil {
-				return err
-			}
+		} else if err != nil {
+			return err
 		}
+		// Another writer may have claimed this encoded directory since resolve.
+		return s.R.CheckProject()
 	}
 	return nil
 }
@@ -682,11 +686,21 @@ func fileMode(real string) (os.FileMode, error) {
 }
 
 func writeAtomic(real string, data []byte, perm os.FileMode) error {
+	return publishAtomic(real, data, perm, true)
+}
+
+func createAtomic(real string, data []byte, perm os.FileMode) error {
+	return publishAtomic(real, data, perm, false)
+}
+
+func publishAtomic(real string, data []byte, perm os.FileMode, replace bool) error {
 	createPerm := perm
 	preserve := false
-	if info, err := os.Stat(real); err == nil {
-		createPerm = info.Mode().Perm()
-		preserve = true
+	if replace {
+		if info, err := os.Stat(real); err == nil {
+			createPerm = info.Mode().Perm()
+			preserve = true
+		}
 	}
 
 	dir := filepath.Dir(real)
@@ -716,10 +730,11 @@ func writeAtomic(real string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	closed = true
-	if err := os.Rename(tmpName, real); err != nil {
-		return err
+	if replace {
+		return os.Rename(tmpName, real)
 	}
-	return nil
+	// Link publishes the completed file only if the destination does not exist.
+	return os.Link(tmpName, real)
 }
 
 func createTemp(dir, base string, perm os.FileMode) (*os.File, error) {

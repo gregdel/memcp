@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 var planName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
@@ -63,7 +64,10 @@ func (s *Store) PlanSave(scope, name, text string, overwrite bool) (string, erro
 	if err := os.MkdirAll(filepath.Dir(t.Real), 0o777); err != nil {
 		return "", failed("save", path)
 	}
-	if err := writeAtomic(t.Real, []byte(text), 0o666); err != nil {
+	if err := publishAtomic(t.Real, []byte(text), 0o666, overwrite); err != nil {
+		if !overwrite && errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("Error: plan %s already exists; pass overwrite: true to replace it", path)
+		}
 		return "", failed("save", path)
 	}
 	return fmt.Sprintf("Saved plan at %s", path), nil
@@ -93,7 +97,7 @@ func (s *Store) PlanList(scope string) (string, error) {
 		if err != nil {
 			return "", failed("list", dir)
 		}
-		lines = append(lines, name+"\t"+planTitle(string(data)))
+		lines = append(lines, e.Name()+"\t"+planTitle(string(data)))
 	}
 	if len(lines) == 0 {
 		return fmt.Sprintf("No plans in %s.", dir), nil
@@ -131,5 +135,23 @@ func (s *Store) PlanDelete(scope, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.Delete(path)
+	t, err := s.resolve(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(t.Real)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf(errMissing, path)
+	}
+	if err != nil {
+		return "", failed("delete", path)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("Error: %s is not a plan file", path)
+	}
+	// Unlink cannot remove a directory even if the entry changes after Lstat.
+	if err := syscall.Unlink(t.Real); err != nil {
+		return "", failed("delete", path)
+	}
+	return fmt.Sprintf("Successfully deleted %s", path), nil
 }

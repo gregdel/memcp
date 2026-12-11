@@ -6,9 +6,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -82,6 +84,28 @@ func TestProxyRoundTrip(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(root, "projects", resolve.Encode(project), "x.md")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProxyRejectsRedirect(t *testing.T) {
+	var calls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(target.Close)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/mcp", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirect.Close)
+
+	cs := connectProxy(t, redirect.URL+"/mcp", testToken, "/p")
+	res := callTool(t, cs, map[string]any{"command": "view", "path": "/memories"})
+	if !res.IsError || !strings.Contains(resultText(t, res), "redirects are not allowed") {
+		t.Errorf("unexpected result: %s", resultText(t, res))
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("redirect destination received %d requests, want 0", got)
 	}
 }
 

@@ -228,4 +228,25 @@ func TestServeAPIKeyHeader(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cs.Close() })
 	mustOK(t, callTool(t, cs, map[string]any{"command": "view", "path": "/memories"}))
+
+	const project = "/work/phone"
+	mustOK(t, callNamedTool(t, cs, "plan", map[string]any{
+		"command": "save", "project": project, "name": "idea", "text": "Phone plan",
+	}))
+	res := mustOK(t, callNamedTool(t, cs, "plan", map[string]any{"command": "list"}))
+	if got := resultText(t, res); got != "No plans in /memories/global/plans." {
+		t.Fatalf("default plan scope: %s", got)
+	}
+	for _, tool := range []string{"plan", "other_project"} {
+		res := mustOK(t, callNamedTool(t, cs, tool, map[string]any{"command": "projects"}))
+		if got := resultText(t, res); got != "Projects in the store:\n"+project {
+			t.Fatalf("%s projects: %s", tool, got)
+		}
+	}
+	res = mustOK(t, callNamedTool(t, cs, "other_project", map[string]any{
+		"command": "view", "project": project, "path": "/memories/project/plans/idea.md",
+	}))
+	if !strings.Contains(resultText(t, res), "Phone plan") {
+		t.Fatalf("explicit project view: %s", resultText(t, res))
+	}
 }

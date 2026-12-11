@@ -658,6 +658,86 @@ func TestCheckProjectCollision(t *testing.T) {
 	}
 }
 
+func TestConcurrentCreateOnly(t *testing.T) {
+	for _, tool := range []string{"memory", "plan"} {
+		t.Run(tool, func(t *testing.T) {
+			_, r, _ := newStore(t)
+			path := "/memories/global/item.md"
+			if tool == "plan" {
+				path = "/memories/global/plans/item.md"
+			}
+			const writers = 16
+			type result struct {
+				text string
+				err  error
+			}
+			start := make(chan struct{})
+			results := make(chan result, writers)
+			for i := range writers {
+				go func() {
+					s := New(r)
+					text := fmt.Sprintf("contents %d", i)
+					<-start
+					var err error
+					if tool == "plan" {
+						_, err = s.PlanSave("global", "item", text, false)
+					} else {
+						_, err = s.Create(path, text)
+					}
+					results <- result{text, err}
+				}()
+			}
+			close(start)
+			var winner string
+			successes := 0
+			for range writers {
+				res := <-results
+				if res.err == nil {
+					successes++
+					winner = res.text
+				} else if !strings.Contains(res.err.Error(), "already exists") {
+					t.Errorf("unexpected error: %v", res.err)
+				}
+			}
+			if successes != 1 {
+				t.Fatalf("%d writers reported success, want 1", successes)
+			}
+			target, err := r.Resolve(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := readFile(t, target.Real); got != winner {
+				t.Errorf("file = %q, want %q", got, winner)
+			}
+			entries, err := os.ReadDir(filepath.Dir(target.Real))
+			if err != nil || len(entries) != 1 {
+				t.Errorf("destination directory should only contain the final file: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestPlanDeleteRejectsSymlink(t *testing.T) {
+	s, r, _ := newStore(t)
+	if _, err := s.PlanSave("global", "target", "plan", false); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(r.GlobalDir(), "plans")
+	link := filepath.Join(dir, "link.md")
+	if err := os.Symlink("target.md", link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PlanDelete("global", "link"); err == nil {
+		t.Fatal("plan delete accepted a symlink")
+	}
+	if _, err := os.Readlink(link); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, filepath.Join(dir, "target.md")); got != "plan" {
+		t.Errorf("target = %q, want the original plan", got)
+	}
+}
+
 func TestNoTempFilesLeft(t *testing.T) {
 	s, _, root := newStore(t)
 	createFile(t, s, "/memories/project/f.md", "a\nb\nc\n")

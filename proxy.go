@@ -46,6 +46,10 @@ func newProxy(endpoint, token, projectRoot string) (*proxy, error) {
 		endpoint: endpoint,
 		client: &http.Client{
 			Timeout: time.Minute,
+			// The transport adds credentials after Go's redirect header checks.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return fmt.Errorf("memcp server redirects are not allowed; use the final endpoint URL")
+			},
 			Transport: &headerTransport{
 				base:    http.DefaultTransport,
 				token:   token,

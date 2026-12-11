@@ -185,8 +185,8 @@ func runToken(args []string) int {
 	return 0
 }
 
-// newServer builds the MCP server for one project. An empty projectRoot means a
-// session without a project: only global memory is available.
+// newServer builds the MCP server with a default project. An empty projectRoot
+// leaves only the global scope for memory and todo.
 func newServer(projectRoot string, memory, todo, plan, other mcp.ToolHandler) *mcp.Server {
 	instructions := "Persistent memory shared across sessions and agents. Use the `memory` tool: " +
 		"/memories/global for things true across all projects, /memories/project for the current project (" +
@@ -194,7 +194,8 @@ func newServer(projectRoot string, memory, todo, plan, other mcp.ToolHandler) *m
 	if projectRoot == "" {
 		instructions = "Persistent memory shared across sessions and agents. This session has no project: " +
 			"use the `memory` tool with /memories/global only.\n" +
-			"Use the `todo` tool for follow-ups that must survive across sessions; its scope defaults to global."
+			"Use the `todo` tool for follow-ups that must survive across sessions; its scope defaults to global.\n" +
+			"The `plan` and `other_project` tools can select an explicit project."
 	}
 
 	srv := mcp.NewServer(&mcp.Implementation{Name: "memcp", Version: version}, &mcp.ServerOptions{
@@ -598,7 +599,7 @@ func planInputSchema() *jsonschema.Schema {
 			},
 			"name": {
 				Type:        "string",
-				Description: "Plan name, e.g. sync-rework; required for save, view and delete",
+				Description: "Plan name or filename from list, e.g. sync-rework or sync-rework.md; required for save, view and delete",
 			},
 			"text": {
 				Type:        "string",

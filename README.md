@@ -37,7 +37,7 @@ Store root, first match:
 2. `$XDG_DATA_HOME/memcp` (only if `XDG_DATA_HOME` is absolute)
 3. `~/.local/share/memcp`
 
-The root is created lazily on first write. The server refuses to start if the path is relative or exists as a non-directory.
+The root is created lazily on first write. The server refuses to start if the path is relative or exists as a non-directory. The store filesystem must support hard links for atomic file creation without overwrites.
 
 The project is the git root (first ancestor containing `.git`, file or directory) of the server's working directory, or of `MEMCP_PROJECT` if set (which must be absolute). Each git worktree gets its own project memory. The project key is its path with every non-alphanumeric character replaced by `-`, e.g. `/home/u/src/foo` becomes `projects/-home-u-src-foo/`. A hidden `.path` file in that directory guards against key collisions.
 
@@ -100,7 +100,7 @@ One server can hold the store for every agent, on any machine. Agents keep a loc
 
 ### Tokens
 
-Clients authenticate with tokens from a static file, one `name token` line per client. They send the token as `Authorization: Bearer <token>` or, if they cannot set `Authorization`, as `X-API-Key: <token>`. Blank lines and lines starting with `#` are ignored. The name only appears in the server's logs.
+Clients authenticate with tokens from a static file, one `name token` line per client. They send the token as `Authorization: Bearer <token>` or, if they cannot set `Authorization`, as `X-API-Key: <token>`. Blank lines and lines starting with `#` are ignored. The name only appears in the server's logs. Every valid token grants full access to the shared store. Project selection and client permission prompts are not server-side access controls.
 
 ```sh
 umask 077
@@ -118,7 +118,7 @@ memcp serve -listen 0.0.0.0:8080 -tokens ~/.config/memcp/tokens
 
 This serves stateless Streamable HTTP at `/mcp`, with the store chosen as in [Configuration](#configuration). The server speaks plain HTTP: run it on a trusted network, or put a TLS reverse proxy in front of it. A reverse proxy on the same host that forwards to `127.0.0.1` must set `Host` to the loopback address. Otherwise the SDK's DNS-rebinding protection answers 403. [`contrib/nginx.conf`](contrib/nginx.conf) is an nginx example that terminates TLS on port 443, keeps the upstream `Host`, and disables buffering for event streams. It is also included in release archives.
 
-The project comes from the `X-Memcp-Project` header, a percent-encoded absolute path. The server only uses that path to name the project's memory directory and never looks at it on disk. A request without the header gets a session without a project: only `/memories/global` is available, and `todo` defaults to the global list.
+The project comes from the `X-Memcp-Project` header, a percent-encoded absolute path. The server only uses that path to name the project's memory directory and never looks at it on disk. A request without the header has no current project. `memory` and `todo` can only use the global scope, and `plan` defaults to global. `plan` and `other_project` can still discover and select an explicit project.
 
 ### systemd
 
@@ -144,8 +144,8 @@ claude mcp add --scope user -e MEMCP_TOKEN=<token> memcp -- memcp -remote http:/
 pi mcp add memcp --exposure direct --env MEMCP_TOKEN=<token> -- memcp -remote http://server:8080/mcp
 ```
 
-`MEMCP_DIR` is ignored with `-remote`. If a call fails because the server can't be reached, the proxy returns a tool error rather than retrying, because the call may have been applied. It reconnects on the next call.
+`MEMCP_DIR` is ignored with `-remote`. Use the final `/mcp` URL; the proxy does not follow redirects. If a call fails because the server can't be reached, the proxy returns a tool error rather than retrying, because the call may have been applied. It reconnects on the next call.
 
 ### Claude apps
 
-A claude.ai custom connector, usable from the mobile apps, connects from Anthropic's cloud. It therefore needs the server reachable over public HTTPS on port 443. Add it under Customize → Connectors with the `/mcp` URL and its own token in an `X-API-Key` header, since the connector form does not accept `Authorization`. It sends no project header, so it sees global memory only.
+A claude.ai custom connector, usable from the mobile apps, connects from Anthropic's cloud. It therefore needs the server reachable over public HTTPS on port 443. Add it under Customize → Connectors with the `/mcp` URL and its own token in an `X-API-Key` header, since the connector form does not accept `Authorization`. It sends no project header, so it has no current project. It can still select a project with `plan` or `other_project`.
