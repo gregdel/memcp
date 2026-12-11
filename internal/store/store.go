@@ -102,6 +102,15 @@ func (s *Store) Create(path, fileText string) (string, error) {
 		return "", errors.New(errContentTooLarge)
 	}
 
+	lock, err := s.lockStore(true)
+	if err != nil {
+		return "", failed("create", path)
+	}
+	defer lock.Close()
+	t, err = s.resolve(path)
+	if err != nil {
+		return "", err
+	}
 	if _, err := os.Lstat(t.Real); err == nil {
 		return "", fmt.Errorf("Error: File %s already exists", path)
 	} else if !os.IsNotExist(err) {
@@ -128,10 +137,14 @@ func (s *Store) Create(path, fileText string) (string, error) {
 
 // StrReplace replaces one unique occurrence of oldStr.
 func (s *Store) StrReplace(path, oldStr, newStr string) (string, error) {
-	t, err := s.resolve(path)
+	t, lock, err := s.lockTarget("str_replace", path)
 	if err != nil {
 		return "", err
 	}
+	if lock == nil {
+		return "", missingError(path, true)
+	}
+	defer lock.Close()
 	data, err := s.readExistingFile(t, path, true)
 	if err != nil {
 		return "", err
@@ -199,10 +212,14 @@ func (s *Store) StrReplace(path, oldStr, newStr string) (string, error) {
 
 // Insert inserts text after the given line.
 func (s *Store) Insert(path string, insertLine int, insertText string) (string, error) {
-	t, err := s.resolve(path)
+	t, lock, err := s.lockTarget("insert", path)
 	if err != nil {
 		return "", err
 	}
+	if lock == nil {
+		return "", missingError(path, false)
+	}
+	defer lock.Close()
 	data, err := s.readExistingFile(t, path, false)
 	if err != nil {
 		return "", err
@@ -266,12 +283,18 @@ func (s *Store) Insert(path string, insertLine int, insertText string) (string, 
 
 // Delete removes a file or directory.
 func (s *Store) Delete(path string) (string, error) {
-	t, err := s.resolve(path)
+	t, lock, err := s.lockTarget("delete", path)
 	if err != nil {
 		return "", err
 	}
+	if lock != nil {
+		defer lock.Close()
+	}
 	if t.Scope == vpath.ScopeRoot || t.IsProtected() {
 		return "", fmt.Errorf("Error: cannot delete %s", path)
+	}
+	if lock == nil {
+		return "", fmt.Errorf(errMissing, path)
 	}
 
 	if _, err := os.Lstat(t.Real); err != nil {
@@ -288,9 +311,12 @@ func (s *Store) Delete(path string) (string, error) {
 
 // Rename moves oldPath to newPath.
 func (s *Store) Rename(oldPath, newPath string) (string, error) {
-	oldTarget, err := s.resolve(oldPath)
+	oldTarget, lock, err := s.lockTarget("rename", oldPath)
 	if err != nil {
 		return "", err
+	}
+	if lock != nil {
+		defer lock.Close()
 	}
 	newTarget, err := s.resolve(newPath)
 	if err != nil {
@@ -302,6 +328,9 @@ func (s *Store) Rename(oldPath, newPath string) (string, error) {
 	}
 	if newTarget.Scope == vpath.ScopeRoot || newTarget.IsProtected() {
 		return "", fmt.Errorf("Error: cannot rename to %s", newPath)
+	}
+	if lock == nil {
+		return "", fmt.Errorf(errMissing, oldPath)
 	}
 
 	if _, err := os.Lstat(oldTarget.Real); err != nil {

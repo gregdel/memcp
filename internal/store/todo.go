@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 )
 
@@ -169,8 +168,7 @@ func (s *Store) runTodo(scope, command string, newSize int, apply func(*todoFile
 		return "", errors.New("Error: scope must be project or global")
 	}
 	path := "/memories/" + scope + "/todo.md"
-	lockPath := filepath.Join(s.R.Root, ".lock")
-	if _, err := os.Lstat(lockPath); os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(s.R.Root, lockName)); os.IsNotExist(err) {
 		// Without a lock file, a missing list can be observed without creating anything.
 		// If we do create the lock, re-resolve and reload after acquiring it.
 		t, err := s.resolve(path)
@@ -184,29 +182,17 @@ func (s *Store) runTodo(scope, command string, newSize int, apply func(*todoFile
 			if newSize > MaxFileSize {
 				return "", errors.New(errContentTooLarge)
 			}
-			if err := os.MkdirAll(s.R.Root, 0o700); err != nil {
-				return "", failed(command, path)
-			}
 		} else if err != nil {
 			return "", failed(command, path)
 		}
 	} else if err != nil {
 		return "", failed(command, path)
 	}
-	lock, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	lock, err := s.lockStore(newSize > 0)
 	if err != nil {
 		return "", failed(command, path)
 	}
-	defer lock.Close() // Closing this descriptor releases the lock.
-	for {
-		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
-		if err != syscall.EINTR {
-			break
-		}
-	}
-	if err != nil {
-		return "", failed(command, path)
-	}
+	defer lock.Close()
 
 	t, err := s.resolve(path)
 	if err != nil {

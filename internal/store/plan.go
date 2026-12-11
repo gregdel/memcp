@@ -39,12 +39,20 @@ func (s *Store) PlanSave(scope, name, text string, overwrite bool) (string, erro
 	if err != nil {
 		return "", err
 	}
-	t, err := s.resolve(path)
-	if err != nil {
+	if _, err := s.resolve(path); err != nil {
 		return "", err
 	}
 	if len(text) > MaxFileSize {
 		return "", errors.New(errContentTooLarge)
+	}
+	lock, err := s.lockStore(true)
+	if err != nil {
+		return "", failed("save", path)
+	}
+	defer lock.Close()
+	t, err := s.resolve(path)
+	if err != nil {
+		return "", err
 	}
 	info, err := os.Lstat(t.Real)
 	switch {
@@ -135,10 +143,14 @@ func (s *Store) PlanDelete(scope, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	t, err := s.resolve(path)
+	t, lock, err := s.lockTarget("delete", path)
 	if err != nil {
 		return "", err
 	}
+	if lock == nil {
+		return "", fmt.Errorf(errMissing, path)
+	}
+	defer lock.Close()
 	info, err := os.Lstat(t.Real)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf(errMissing, path)
