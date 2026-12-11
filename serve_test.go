@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -84,6 +87,92 @@ func postStatus(t *testing.T, endpoint string, header http.Header) int {
 	}
 	_ = res.Body.Close()
 	return res.StatusCode
+}
+
+func TestServeGracefulShutdown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	testCtx, cancelTest := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelTest()
+	ctx, cancel := context.WithCancel(testCtx)
+	defer cancel()
+	release, unblock := context.WithCancel(testCtx)
+	started := make(chan struct{})
+	shuttingDown := make(chan struct{})
+	const body = "complete response\n"
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release.Done()
+		_, _ = io.WriteString(w, body)
+	})}
+	defer srv.Close()
+	defer unblock()
+	srv.RegisterOnShutdown(func() { close(shuttingDown) })
+	served := make(chan int, 1)
+	go func() {
+		served <- serveUntil(ctx, srv, ln, 10*time.Second, log.New(io.Discard, "", 0))
+	}()
+
+	req, err := http.NewRequestWithContext(testCtx, http.MethodGet, "http://"+ln.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestDone := make(chan error, 1)
+	go func() {
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			requestDone <- err
+			return
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(res.Body)
+		if err == nil && (res.StatusCode != http.StatusOK || string(data) != body) {
+			err = fmt.Errorf("response: status %d, body %q", res.StatusCode, data)
+		}
+		requestDone <- err
+	}()
+
+	select {
+	case <-started:
+	case err := <-requestDone:
+		t.Fatalf("request finished before handler started: %v", err)
+	case <-testCtx.Done():
+		t.Fatal("handler did not start")
+	}
+	cancel()
+	select {
+	case <-shuttingDown:
+	case <-testCtx.Done():
+		t.Fatal("shutdown did not start")
+	}
+	// Give Serve time to return after the listener closes, while the handler
+	// is still blocked. A nonblocking check could miss an early return.
+	select {
+	case code := <-served:
+		t.Fatalf("serve returned %d with a request still in flight", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-requestDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-testCtx.Done():
+		t.Fatal("request did not finish")
+	}
+	select {
+	case code := <-served:
+		if code != 0 {
+			t.Fatalf("serve returned %d, want 0", code)
+		}
+	case <-testCtx.Done():
+		t.Fatal("serve did not return")
+	}
 }
 
 func TestServeRejects(t *testing.T) {

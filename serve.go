@@ -73,14 +73,30 @@ func runServe(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	return serveUntil(ctx, srv, ln, 10*time.Second, logger)
+}
+
+func serveUntil(ctx context.Context, srv *http.Server, ln net.Listener, timeout time.Duration, logger *log.Logger) int {
+	stopped := make(chan struct{})
+	defer close(stopped)
+	shutdownErr := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		select {
+		case <-stopped:
+			return
+		case <-ctx.Done():
+		}
+		shutdown, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		_ = srv.Shutdown(shutdown)
+		shutdownErr <- srv.Shutdown(shutdown)
 	}()
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		logger.Print(err)
+		return 1
+	}
+	// Serve returns when shutdown starts, not when active requests finish.
+	if err := <-shutdownErr; err != nil {
+		logger.Printf("serve: shutdown: %v", err)
 		return 1
 	}
 	return 0
