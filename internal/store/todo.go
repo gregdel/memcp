@@ -240,8 +240,8 @@ func (s *Store) runTodo(scope, command string, newSize int, apply func(*todoFile
 		if len(content) > MaxFileSize {
 			return "", errors.New(errContentTooLarge)
 		}
-		if err := s.ensureScope(t); err != nil {
-			return "", failed(command, path)
+		if err := s.ensureScope(t, command, path); err != nil {
+			return "", err
 		}
 		if err := os.MkdirAll(filepath.Dir(t.Real), 0o777); err != nil {
 			return "", failed(command, path)

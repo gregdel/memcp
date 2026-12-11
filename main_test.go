@@ -4,14 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gregdel/memcp/internal/resolve"
-	"github.com/gregdel/memcp/internal/store"
 	"github.com/gregdel/memcp/internal/vpath"
 )
 
@@ -24,12 +26,7 @@ func newTestClient(t *testing.T) *mcp.ClientSession {
 // empty projectRoot means a session without a project.
 func newTestClientFor(t *testing.T, root, projectRoot string) *mcp.ClientSession {
 	t.Helper()
-	r := &vpath.Resolver{Root: root, ProjectRoot: projectRoot}
-	if projectRoot != "" {
-		r.ProjectKey = resolve.Encode(projectRoot)
-	}
-	st := store.New(r)
-	srv := newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root), searchHandler(st))
+	srv := newLocalServer(root, projectRoot)
 
 	ctx := context.Background()
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -113,7 +110,7 @@ func TestServerInstructionsAndTools(t *testing.T) {
 	checkToolSchema(t, tools["todo"], "todo", todoDescription, []string{"list", "add", "update", "remove"})
 	checkToolSchema(t, tools["plan"], "plan", planDescription, []string{"save", "list", "view", "delete", "projects"})
 	checkToolSchema(t, tools["other_project"], "other_project", otherProjectDescription,
-		[]string{"view", "create", "str_replace", "insert", "delete", "rename", "list", "add", "update", "remove", "projects"})
+		[]string{"view", "create", "str_replace", "insert", "delete", "rename", "list", "add", "update", "remove", "projects", "create_project", "link", "unlink"})
 }
 
 func checkToolSchema(t *testing.T, tool *mcp.Tool, name, description string, wantEnum []string) {
@@ -486,8 +483,8 @@ func TestOtherProjectTool(t *testing.T) {
 		want string
 	}{
 		{map[string]any{"command": "list"}, "Error: missing required parameter `project` for command list"},
-		{map[string]any{"command": "list", "project": "rel/path"}, "Error: project must be a clean absolute path, got rel/path"},
-		{map[string]any{"command": "list", "project": "/a/../b"}, "Error: project must be a clean absolute path, got /a/../b"},
+		{map[string]any{"command": "list", "project": "rel/path"}, "Error: project must be a clean absolute path or a valid project name, got rel/path"},
+		{map[string]any{"command": "list", "project": "/a/../b"}, "Error: project must be a clean absolute path or a valid project name, got /a/../b"},
 		{map[string]any{"command": "list", "project": other, "scope": "global"}, "Error: scope is not available here; todo commands use the other project's list"},
 		{map[string]any{"command": "view", "project": other, "path": "/memories/global"}, "Error: only /memories/project paths are available here, got /memories/global"},
 		{map[string]any{"command": "view", "project": other, "path": "/memories"}, "Error: only /memories/project paths are available here, got /memories"},
@@ -563,7 +560,7 @@ func TestPlanTool(t *testing.T) {
 		{map[string]any{"command": "view"}, "Error: missing required parameter `name` for command view"},
 		{map[string]any{"command": "save", "name": "x"}, "Error: missing required parameter `text` for command save"},
 		{map[string]any{"command": "view", "name": "../x"}, `Error: invalid plan name "../x"; use letters, digits, '.', '_' and '-', e.g. sync-rework`},
-		{map[string]any{"command": "list", "project": "rel"}, "Error: project must be a clean absolute path, got rel"},
+		{map[string]any{"command": "list", "project": "rel"}, "Error: unknown project rel; create it with create_project"},
 		{map[string]any{"command": "view", "name": "gone"}, "The path /memories/project/plans/gone.md does not exist. Please provide a valid path."},
 		{map[string]any{"command": "bogus"}, "Error: unknown command bogus"},
 		{map[string]any{}, "Error: unknown command "},
@@ -578,6 +575,132 @@ func TestPlanTool(t *testing.T) {
 	res = callTool(t, cs, map[string]any{"command": "view", "path": "/memories/project/plans/dir.md/x.md"})
 	if res.IsError {
 		t.Fatalf("plan delete did not preserve the note: %s", resultText(t, res))
+	}
+}
+
+func TestNamedProjectInExistingSession(t *testing.T) {
+	root := t.TempDir()
+	const checkout, name = "/work/checkout", "ideas"
+	phone := newTestClientFor(t, root, "")
+	cs := newTestClientFor(t, root, checkout)
+	ok := func(cs *mcp.ClientSession, tool string, args map[string]any) string {
+		t.Helper()
+		return resultText(t, mustOK(t, callNamedTool(t, cs, tool, args)))
+	}
+	const path = "/memories/project/note.md"
+	view := map[string]any{"command": "view", "path": path}
+	if res := callTool(t, cs, view); !res.IsError {
+		t.Fatal("checkout had a note before linking")
+	}
+	unknown := callNamedTool(t, phone, "other_project", map[string]any{"command": "list", "project": name})
+	if got := resultText(t, unknown); !unknown.IsError || got != "Error: unknown project ideas; create it with create_project" {
+		t.Fatalf("select unknown project: %q, isError=%t", got, unknown.IsError)
+	}
+	ok(phone, "other_project", map[string]any{"command": "create_project", "project": name})
+	ok(phone, "other_project", map[string]any{"command": "create", "project": name, "path": path, "file_text": "phone note"})
+	ok(phone, "other_project", map[string]any{"command": "add", "project": name, "text": "phone todo"})
+	ok(phone, "plan", map[string]any{"command": "save", "project": name, "name": "first", "text": "phone plan"})
+	if got := ok(phone, "plan", map[string]any{"command": "projects"}); got != "Projects in the store:\nideas (no paths)" {
+		t.Fatalf("projects: %q", got)
+	}
+	if res := callTool(t, cs, view); !res.IsError {
+		t.Fatal("checkout was automatically linked to the named project")
+	}
+	ok(cs, "other_project", map[string]any{"command": "link", "project": name})
+	if got := ok(cs, "memory", view); !strings.Contains(got, "phone note") {
+		t.Fatalf("next call did not see linked memory: %q", got)
+	}
+
+	// All default-project tools in this already-open session use the link,
+	// including when MCP processes calls concurrently.
+	var wg sync.WaitGroup
+	for _, tc := range []struct {
+		tool, want string
+		args       map[string]any
+	}{
+		{"memory", "phone note", view},
+		{"todo", "phone todo", map[string]any{"command": "list"}},
+		{"plan", "phone plan", map[string]any{"command": "list"}},
+		{"search", "phone note", map[string]any{"query": "phone note"}},
+	} {
+		wg.Go(func() {
+			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+			if err != nil {
+				t.Errorf("%s: %v", tc.tool, err)
+				return
+			}
+			if len(res.Content) != 1 {
+				t.Errorf("%s: got %d content items", tc.tool, len(res.Content))
+				return
+			}
+			text, _ := res.Content[0].(*mcp.TextContent)
+			if res.IsError || text == nil || !strings.Contains(text.Text, tc.want) {
+				t.Errorf("%s: got %+v, want %q", tc.tool, text, tc.want)
+			}
+		})
+	}
+	wg.Wait()
+
+	if got := ok(phone, "other_project", map[string]any{"command": "view", "project": checkout, "path": path}); !strings.Contains(got, "phone note") {
+		t.Fatalf("other_project via alias: %q", got)
+	}
+	if got := ok(phone, "plan", map[string]any{"command": "list", "project": checkout}); !strings.Contains(got, "phone plan") {
+		t.Fatalf("plan via alias: %q", got)
+	}
+	ok(cs, "memory", map[string]any{"command": "create", "path": "/memories/project/second.md", "file_text": "checkout note"})
+	for _, path := range []string{filepath.Join(root, "projects", name, ".path"), filepath.Join(root, "projects", resolve.Encode(checkout))} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("%s should not exist: %v", path, err)
+		}
+	}
+	ok(cs, "other_project", map[string]any{"command": "unlink", "project": name})
+	if res := callTool(t, cs, view); !res.IsError {
+		t.Fatal("checkout still sees target memory after unlink")
+	}
+	if got := ok(phone, "other_project", map[string]any{"command": "view", "project": name, "path": path}); !strings.Contains(got, "phone note") {
+		t.Fatalf("unlink removed target memory: %q", got)
+	}
+}
+
+func TestInvalidAliasesDoNotBlockGlobalScope(t *testing.T) {
+	root := t.TempDir()
+	const checkout = "/work/fresh"
+	junk := filepath.Join(root, "projects", "junk")
+	if err := os.MkdirAll(junk, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(junk, ".paths"), []byte("relative\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs := newTestClientFor(t, root, checkout)
+	mustOK(t, callTool(t, cs, map[string]any{"command": "view", "path": "/memories/global"}))
+	mustOK(t, callTool(t, cs, map[string]any{"command": "create", "path": "/memories/global/note.md", "file_text": "global note"}))
+	res := mustOK(t, callTool(t, cs, map[string]any{"command": "view", "path": "/memories"}))
+	if got := resultText(t, res); !strings.Contains(got, "/memories/global/note.md") || strings.Contains(got, "/memories/project") {
+		t.Errorf("root listing with unresolved project: %q", got)
+	}
+	mustOK(t, callNamedTool(t, cs, "todo", map[string]any{"command": "add", "scope": "global", "text": "global todo"}))
+	for _, tool := range []string{"other_project", "plan"} {
+		res := mustOK(t, callNamedTool(t, cs, tool, map[string]any{"command": "projects"}))
+		if got := resultText(t, res); got != "Projects in the store:\njunk (invalid .paths)" {
+			t.Errorf("%s projects = %q", tool, got)
+		}
+	}
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"memory", map[string]any{"command": "create", "path": "/memories/project/note.md", "file_text": "project note"}},
+		{"todo", map[string]any{"command": "list"}},
+		{"plan", map[string]any{"command": "list"}},
+	} {
+		res := callNamedTool(t, cs, tc.tool, tc.args)
+		if got := resultText(t, res); !res.IsError || got != "Error: invalid project metadata for junk (.paths)" {
+			t.Errorf("%s = %q, isError=%t", tc.tool, got, res.IsError)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(root, "projects", resolve.Encode(checkout))); !os.IsNotExist(err) {
+		t.Fatalf("checkout unexpectedly has its own directory: %v", err)
 	}
 }
 

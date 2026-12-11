@@ -66,8 +66,8 @@ func (s *Store) PlanSave(scope, name, text string, overwrite bool) (string, erro
 	if hasNonDirAncestor(t.Real, t.ScopeDir) {
 		return "", failed("save", path)
 	}
-	if err := s.ensureScope(t); err != nil {
-		return "", failed("save", path)
+	if err := s.ensureScope(t, "save", path); err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(t.Real), 0o777); err != nil {
 		return "", failed("save", path)

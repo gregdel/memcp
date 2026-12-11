@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -44,19 +43,21 @@ const searchDescription = "Search memory files in one scope for a literal substr
 
 const planDescription = "Plans saved for later, as markdown documents at /memories/project/plans/<name>.md " +
 	"(a project) or /memories/global/plans/<name>.md (no project). Use it when the user asks to save, find or resume a plan. " +
-	"`project` is the absolute path of a project's git root; omit it for the current project. " +
+	"`project` is a project name or the absolute path of a project's git root; omit it for the current project. " +
 	"In a session without a project, run `projects` before saving and ask the user which project the plan belongs to; " +
 	"omit `project` only if the user says it belongs to none, which saves it to global plans. " +
+	"Use `other_project create_project` to make a named project without a checkout, then `other_project link` or `unlink` in a checkout to bind or unbind it. " +
 	"Write a plan so that a later session in that project can act on it without this conversation. " +
 	"Delete a plan once it is done or abandoned. Commands: save, list, view, delete, projects."
 
 const otherProjectDescription = "Memory and todos of another project. Use it only when the user explicitly asks you to " +
 	"read or change another project's memory or todos; never on your own initiative. " +
-	"`project` is the absolute path of that project's git root (as `projects` lists it, or as the user gives it; " +
+	"`project` is a project name or the absolute path of that project's git root (as `projects` lists it, or as the user gives it; " +
 	"a new path starts an empty project memory). Within it, `/memories/project/` and the todo commands refer to that " +
 	"project, exactly as the `memory` and `todo` tools do for the current one; `/memories/global` is not available here. " +
+	"Use `create_project` with a new name even without a checkout, then `link` or `unlink` in a checkout to bind or unbind it. " +
 	"Commands: view, create, str_replace, insert, delete, rename (as `memory`); list, add, update, remove (as `todo`); " +
-	"projects (list the projects in the store, no `project` needed)."
+	"create_project, link, unlink; projects (list the projects in the store, no `project` needed)."
 
 func main() {
 	if len(os.Args) > 1 {
@@ -149,12 +150,7 @@ func runStdio(args []string) int {
 			return 1
 		}
 		logger.Printf("store root: %s", root)
-		st := store.New(&vpath.Resolver{
-			Root:        root,
-			ProjectRoot: projectRoot,
-			ProjectKey:  resolve.Encode(projectRoot),
-		})
-		srv = newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root), searchHandler(st))
+		srv = newLocalServer(root, projectRoot)
 	}
 	logger.Printf("project root: %s", projectRoot)
 
@@ -186,6 +182,18 @@ func runToken(args []string) int {
 	}
 	fmt.Printf("%s %s\n", fs.Arg(0), token)
 	return 0
+}
+
+// newLocalServer resolves the session checkout per call so links take effect
+// without a restart or mutation of a resolver shared by concurrent calls.
+func newLocalServer(root, projectRoot string) *mcp.Server {
+	withCheckout := func(handler func(*store.Store) mcp.ToolHandler) mcp.ToolHandler {
+		return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return handler(store.New(vpath.NewResolver(root, projectRoot)))(ctx, req)
+		}
+	}
+	return newServer(projectRoot, withCheckout(memoryHandler), withCheckout(todoHandler),
+		planHandler(root, projectRoot), otherProjectHandler(root, projectRoot), withCheckout(searchHandler))
 }
 
 // newServer builds the MCP server with a default project. An empty projectRoot
@@ -570,11 +578,11 @@ func otherProjectInputSchema() *jsonschema.Schema {
 	schema := memoryInputSchema()
 	schema.Properties["command"].Enum = []any{
 		"view", "create", "str_replace", "insert", "delete", "rename",
-		"list", "add", "update", "remove", "projects",
+		"list", "add", "update", "remove", "projects", "create_project", "link", "unlink",
 	}
 	schema.Properties["project"] = &jsonschema.Schema{
 		Type:        "string",
-		Description: "Absolute path of the other project's git root; required except for projects",
+		Description: "Project name or absolute git root path; a new name for create_project; omit for projects",
 	}
 	for name, prop := range todoInputSchema(true).Properties {
 		if name != "command" && name != "scope" {
@@ -584,7 +592,7 @@ func otherProjectInputSchema() *jsonschema.Schema {
 	return schema
 }
 
-func otherProjectHandler(root string) mcp.ToolHandler {
+func otherProjectHandler(root, projectRoot string) mcp.ToolHandler {
 	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var mem memoryInput
 		var todo todoInput
@@ -598,7 +606,7 @@ func otherProjectHandler(root string) mcp.ToolHandler {
 				}
 			}
 		}
-		text, err := dispatchOtherProject(root, target.Project, &mem, &todo)
+		text, err := dispatchOtherProject(root, projectRoot, target.Project, &mem, &todo)
 		if err != nil {
 			return toolResult(err.Error(), true), nil
 		}
@@ -606,19 +614,26 @@ func otherProjectHandler(root string) mcp.ToolHandler {
 	}
 }
 
-func dispatchOtherProject(root string, project *string, mem *memoryInput, todo *todoInput) (string, error) {
+func dispatchOtherProject(root, checkout string, project *string, mem *memoryInput, todo *todoInput) (string, error) {
 	command := ""
 	if mem.Command != nil {
 		command = *mem.Command
 	}
+	session := store.New(&vpath.Resolver{Root: root})
 	if command == "projects" {
-		return store.New(&vpath.Resolver{Root: root}).Projects()
+		return session.Projects()
 	}
-	projectRoot, err := requiredString(project, "project", command, true)
+	selector, err := requiredString(project, "project", command, true)
 	if err != nil {
 		return "", err
 	}
-	st, err := projectStore(root, projectRoot)
+	switch command {
+	case "create_project":
+		return session.CreateProject(selector)
+	case "link", "unlink":
+		return session.LinkProject(checkout, selector, command == "unlink")
+	}
+	st, err := store.OpenProject(root, selector)
 	if err != nil {
 		return "", err
 	}
@@ -645,19 +660,6 @@ func dispatchOtherProject(root string, project *string, mem *memoryInput, todo *
 	return dispatch(st, command, mem)
 }
 
-// projectStore returns a store for the project rooted at projectRoot, which
-// is used as given, like the project header in network mode.
-func projectStore(root, projectRoot string) (*store.Store, error) {
-	if strings.ContainsRune(projectRoot, 0) || !filepath.IsAbs(projectRoot) || filepath.Clean(projectRoot) != projectRoot {
-		return nil, fmt.Errorf("Error: project must be a clean absolute path, got %s", projectRoot)
-	}
-	return store.New(&vpath.Resolver{
-		Root:        root,
-		ProjectRoot: projectRoot,
-		ProjectKey:  resolve.Encode(projectRoot),
-	}), nil
-}
-
 func planInputSchema() *jsonschema.Schema {
 	return &jsonschema.Schema{
 		Type:     "object",
@@ -670,7 +672,7 @@ func planInputSchema() *jsonschema.Schema {
 			},
 			"project": {
 				Type:        "string",
-				Description: "Absolute path of the project's git root; omit for the current project, or for global plans in a session without a project",
+				Description: "Project name or absolute git root path; omit for the current project, or for global plans in a session without a project",
 			},
 			"name": {
 				Type:        "string",
@@ -699,7 +701,7 @@ type planInput struct {
 	ViewRange *[]int  `json:"view_range"`
 }
 
-func planHandler(st *store.Store) mcp.ToolHandler {
+func planHandler(root, projectRoot string) mcp.ToolHandler {
 	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var in planInput
 		if len(req.Params.Arguments) > 0 {
@@ -707,7 +709,7 @@ func planHandler(st *store.Store) mcp.ToolHandler {
 				return nil, fmt.Errorf("invalid arguments: %w", err)
 			}
 		}
-		text, err := dispatchPlan(st, &in)
+		text, err := dispatchPlan(root, projectRoot, &in)
 		if err != nil {
 			return toolResult(err.Error(), true), nil
 		}
@@ -715,21 +717,26 @@ func planHandler(st *store.Store) mcp.ToolHandler {
 	}
 }
 
-func dispatchPlan(st *store.Store, in *planInput) (string, error) {
+func dispatchPlan(root, checkout string, in *planInput) (string, error) {
 	command := ""
 	if in.Command != nil {
 		command = *in.Command
 	}
 	if command == "projects" {
-		return st.Projects()
+		return store.New(&vpath.Resolver{Root: root}).Projects()
 	}
-	scope := "project"
+	var st *store.Store
 	if in.Project != nil {
 		var err error
-		if st, err = projectStore(st.R.Root, *in.Project); err != nil {
+		st, err = store.OpenProject(root, *in.Project)
+		if err != nil {
 			return "", err
 		}
-	} else if !st.R.HasProject() {
+	} else {
+		st = store.New(vpath.NewResolver(root, checkout))
+	}
+	scope := "project"
+	if !st.R.HasProject() {
 		scope = "global"
 	}
 	switch command {

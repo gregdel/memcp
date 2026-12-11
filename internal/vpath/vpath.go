@@ -5,11 +5,9 @@ package vpath
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // Scope identifies which part of the store a virtual path belongs to.
@@ -33,12 +31,12 @@ func InvalidPath(v string) error {
 	return fmt.Errorf("Error: invalid path %s", v)
 }
 
-// Resolver maps virtual paths into a store rooted at Root for a project whose
-// resolved root is ProjectRoot and whose encoded directory name is ProjectKey.
+// Resolver maps virtual paths into a store rooted at Root.
 type Resolver struct {
 	Root        string // store root (absolute, may not exist yet)
-	ProjectRoot string // resolved project root
-	ProjectKey  string // resolve.Encode(ProjectRoot)
+	ProjectRoot string // client checkout root; empty when selecting a name directly
+	ProjectKey  string // directory name, empty if no project was resolved
+	ProjectErr  error  // lookup error, reported only for project operations
 }
 
 // Target is the result of resolving a virtual path.
@@ -64,13 +62,13 @@ func (r *Resolver) GlobalDir() string {
 	return filepath.Join(r.Root, "global")
 }
 
-// HasProject reports whether the resolver has a project scope. Without one,
-// ProjectDir must not be used: it would name the parent of every project.
+// HasProject reports whether a project was selected, even if lookup failed.
 func (r *Resolver) HasProject() bool {
-	return r.ProjectKey != ""
+	return r.ProjectRoot != "" || r.ProjectKey != ""
 }
 
-// ProjectDir returns the real project scope directory.
+// ProjectDir returns the real project scope directory. It requires a nonempty
+// ProjectKey; otherwise it would name the parent of every project.
 func (r *Resolver) ProjectDir() string {
 	return filepath.Join(r.Root, "projects", r.ProjectKey)
 }
@@ -118,6 +116,9 @@ func (r *Resolver) Resolve(v string) (Target, error) {
 		scope = ScopeGlobal
 		scopeDir = r.GlobalDir()
 	case "project":
+		if r.ProjectErr != nil {
+			return Target{}, r.ProjectErr
+		}
 		if !r.HasProject() {
 			return Target{}, ErrNoProject
 		}
@@ -159,70 +160,6 @@ func (r *Resolver) Resolve(v string) (Target, error) {
 	}
 
 	return target, nil
-}
-
-// CheckProject implements the collision guard from PLAN §4.5.
-func (r *Resolver) CheckProject() error {
-	if !r.HasProject() {
-		return ErrNoProject
-	}
-	root, err := os.OpenRoot(r.Root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("Error: %w", err)
-	}
-	defer root.Close()
-	owner, err := ReadProjectPath(root, r.ProjectKey)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("Error: %w", err)
-	}
-	if owner != r.ProjectRoot {
-		return fmt.Errorf("Error: project memory directory projects/%s belongs to %s, not %s", r.ProjectKey, owner, r.ProjectRoot)
-	}
-	return nil
-}
-
-// ReadProjectPath reads the recorded project root from a store directory key.
-// A missing record returns an error matching os.ErrNotExist.
-func ReadProjectPath(root *os.Root, key string) (string, error) {
-	const maxSize = 4096
-	name := filepath.Join("projects", key, ".path")
-	invalid := func() error { return fmt.Errorf("invalid project metadata for %s", key) }
-	info, err := root.Lstat(name)
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxSize {
-		return "", invalid()
-	}
-
-	// Do not block if the file is replaced with a FIFO between Lstat and open.
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return "", invalid()
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
-	if err != nil {
-		return "", err
-	}
-	owner := strings.TrimSuffix(string(data), "\n")
-	if len(data) > maxSize || strings.ContainsRune(owner, 0) || !filepath.IsAbs(owner) || filepath.Clean(owner) != owner {
-		return "", invalid()
-	}
-	return owner, nil
 }
 
 func (r *Resolver) checkSymlinks(real, virtual string) error {

@@ -120,8 +120,8 @@ func (s *Store) Create(path, fileText string) (string, error) {
 		return "", failed("create", path)
 	}
 
-	if err := s.ensureScope(t); err != nil {
-		return "", failed("create", path)
+	if err := s.ensureScope(t, "create", path); err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(t.Real), 0o777); err != nil {
 		return "", failed("create", path)
@@ -179,8 +179,8 @@ func (s *Store) StrReplace(path, oldStr, newStr string) (string, error) {
 	if err != nil {
 		return "", failed("str_replace", path)
 	}
-	if err := s.ensureScope(t); err != nil {
-		return "", failed("str_replace", path)
+	if err := s.ensureScope(t, "str_replace", path); err != nil {
+		return "", err
 	}
 	if err := writeAtomic(t.Real, []byte(newContent), mode); err != nil {
 		return "", failed("str_replace", path)
@@ -272,8 +272,8 @@ func (s *Store) Insert(path string, insertLine int, insertText string) (string, 
 	if err != nil {
 		return "", failed("insert", path)
 	}
-	if err := s.ensureScope(t); err != nil {
-		return "", failed("insert", path)
+	if err := s.ensureScope(t, "insert", path); err != nil {
+		return "", err
 	}
 	if err := writeAtomic(t.Real, []byte(newContent), mode); err != nil {
 		return "", failed("insert", path)
@@ -349,8 +349,8 @@ func (s *Store) Rename(oldPath, newPath string) (string, error) {
 		return "", fmt.Errorf("Error: cannot move %s into itself", oldPath)
 	}
 
-	if err := s.ensureScope(newTarget); err != nil {
-		return "", failed("rename", oldPath)
+	if err := s.ensureScope(newTarget, "rename", oldPath); err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(newTarget.Real), 0o777); err != nil {
 		return "", failed("rename", oldPath)
@@ -413,29 +413,46 @@ func failed(command, path string) error {
 	return fmt.Errorf("Error: failed to %s %s", command, path)
 }
 
-func (s *Store) ensureScope(t vpath.Target) error {
+func (s *Store) ensureScope(t vpath.Target, command, path string) error {
 	if t.Scope == vpath.ScopeRoot {
 		return nil
 	}
 	if err := os.MkdirAll(s.R.Root, 0o700); err != nil {
-		return err
+		return failed(command, path)
 	}
 	if t.Scope == vpath.ScopeProject {
+		if !s.R.UsesProjectPath() {
+			// Named and aliased scopes exist already; never claim their .path.
+			return s.R.CheckProject()
+		}
+		if _, err := os.Lstat(t.ScopeDir); errors.Is(err, os.ErrNotExist) {
+			// A link may have won the store lock since this call resolved its
+			// key. Do not create a native directory that would shadow it.
+			r := vpath.NewResolver(s.R.Root, s.R.ProjectRoot)
+			if r.ProjectErr != nil {
+				return r.ProjectErr
+			}
+			if r.ProjectKey != s.R.ProjectKey {
+				return errors.New("Error: project binding changed; retry")
+			}
+		} else if err != nil {
+			return failed(command, path)
+		}
 		if err := os.MkdirAll(filepath.Join(s.R.Root, "projects"), 0o700); err != nil {
-			return err
+			return failed(command, path)
 		}
 	}
 	if err := os.MkdirAll(t.ScopeDir, 0o700); err != nil {
-		return err
+		return failed(command, path)
 	}
 	if t.Scope == vpath.ScopeProject {
 		pathFile := filepath.Join(t.ScopeDir, ".path")
 		if _, err := os.Lstat(pathFile); errors.Is(err, os.ErrNotExist) {
 			if err := createAtomic(pathFile, []byte(s.R.ProjectRoot+"\n"), 0o600); err != nil && !errors.Is(err, os.ErrExist) {
-				return err
+				return failed(command, path)
 			}
 		} else if err != nil {
-			return err
+			return failed(command, path)
 		}
 		// Another writer may have claimed this encoded directory since resolve.
 		return s.R.CheckProject()
@@ -474,12 +491,14 @@ func (s *Store) viewVirtualRoot(displayPath string) (string, error) {
 	scopes := []scopeDir{{"/memories/global", s.R.GlobalDir()}}
 	rootSize := dirSize(s.R.Root)
 	footer := fmt.Sprintf("(project root: %s)", s.R.ProjectRoot)
-	if s.R.HasProject() {
+	if s.R.ProjectKey != "" {
 		scopes = append(scopes, scopeDir{"/memories/project", s.R.ProjectDir()})
 	} else {
-		// The store root also holds every project: report only what is visible.
+		// Without a resolved project, report only the global scope.
 		rootSize = dirSize(s.R.GlobalDir())
-		footer = "(no project)"
+		if !s.R.HasProject() {
+			footer = "(no project)"
+		}
 	}
 	entries := []listingEntry{{
 		virtual: "/memories",

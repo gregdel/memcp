@@ -247,6 +247,34 @@ func TestServeProjects(t *testing.T) {
 	}
 }
 
+func TestServeNamedProjectAlias(t *testing.T) {
+	ts, root := newTestHTTPServer(t)
+	endpoint := ts.URL + "/mcp"
+	const checkout = "/client/work/my project"
+	phone, err := connectHTTP(t, endpoint, testToken, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := connectHTTP(t, endpoint, testToken, url.PathEscape(checkout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, callNamedTool(t, phone, "other_project", map[string]any{"command": "create_project", "project": "ideas"}))
+	mustOK(t, callNamedTool(t, phone, "plan", map[string]any{"command": "save", "project": "ideas", "name": "first", "text": "from phone"}))
+	mustOK(t, callNamedTool(t, client, "other_project", map[string]any{"command": "link", "project": "ideas"}))
+
+	res := mustOK(t, callNamedTool(t, client, "plan", map[string]any{"command": "view", "name": "first"}))
+	if got := resultText(t, res); !strings.Contains(got, "from phone") {
+		t.Fatalf("view via header alias: %q", got)
+	}
+	if got := client.InitializeResult().Instructions; !strings.Contains(got, "("+checkout+")") {
+		t.Fatalf("instructions: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "projects", resolve.Encode(checkout))); !os.IsNotExist(err) {
+		t.Fatalf("checkout unexpectedly has its own directory: %v", err)
+	}
+}
+
 func TestServeNoProject(t *testing.T) {
 	ts, root := newTestHTTPServer(t)
 	endpoint := ts.URL + "/mcp"

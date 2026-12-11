@@ -20,9 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gregdel/memcp/internal/resolve"
-	"github.com/gregdel/memcp/internal/store"
 	"github.com/gregdel/memcp/internal/tokens"
-	"github.com/gregdel/memcp/internal/vpath"
 )
 
 // projectHeader carries the client's project root, percent-encoded with
@@ -114,12 +112,7 @@ func newHTTPHandler(root string, set *tokens.Set, logger *log.Logger) http.Handl
 	}
 	getServer := func(r *http.Request) *mcp.Server {
 		projectRoot, _ := r.Context().Value(projectKey{}).(string)
-		r2 := &vpath.Resolver{Root: root, ProjectRoot: projectRoot}
-		if projectRoot != "" {
-			r2.ProjectKey = resolve.Encode(projectRoot)
-		}
-		st := store.New(r2)
-		return newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root), searchHandler(st))
+		return newLocalServer(root, projectRoot)
 	}
 	mcpHandler := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true})
 
