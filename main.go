@@ -39,6 +39,9 @@ const todoDescription = "Persistent todo lists shared across sessions and agents
 	"List project todos when resuming work; mark an item done only after it is verified; remove obsolete items. " +
 	"Items are addressed by the id shown by list (e.g. a3f2). Commands: list, add, update, remove."
 
+const searchDescription = "Search memory files in one scope for a literal substring. " +
+	"Returns path:line excerpts to open with the `memory` tool's `view` command."
+
 const planDescription = "Plans saved for later, as markdown documents at /memories/project/plans/<name>.md " +
 	"(a project) or /memories/global/plans/<name>.md (no project). Use it when the user asks to save, find or resume a plan. " +
 	"`project` is the absolute path of a project's git root; omit it for the current project. " +
@@ -138,7 +141,7 @@ func runStdio(args []string) int {
 		}
 		defer p.close()
 		logger.Printf("remote: %s", *remote)
-		srv = newServer(projectRoot, p.handler, p.handler, p.handler, p.handler)
+		srv = newServer(projectRoot, p.handler, p.handler, p.handler, p.handler, p.handler)
 	} else {
 		root, err := resolve.StoreRoot(os.Getenv)
 		if err != nil {
@@ -151,7 +154,7 @@ func runStdio(args []string) int {
 			ProjectRoot: projectRoot,
 			ProjectKey:  resolve.Encode(projectRoot),
 		})
-		srv = newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root))
+		srv = newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root), searchHandler(st))
 	}
 	logger.Printf("project root: %s", projectRoot)
 
@@ -186,8 +189,8 @@ func runToken(args []string) int {
 }
 
 // newServer builds the MCP server with a default project. An empty projectRoot
-// leaves only the global scope for memory and todo.
-func newServer(projectRoot string, memory, todo, plan, other mcp.ToolHandler) *mcp.Server {
+// leaves only the global scope for memory, todo, and search.
+func newServer(projectRoot string, memory, todo, plan, other, search mcp.ToolHandler) *mcp.Server {
 	instructions := "Persistent memory shared across sessions and agents. Use the `memory` tool: " +
 		"/memories/global for things true across all projects, /memories/project for the current project (" +
 		projectRoot + ").\nUse the `todo` tool for follow-ups that must survive across sessions."
@@ -221,6 +224,11 @@ func newServer(projectRoot string, memory, todo, plan, other mcp.ToolHandler) *m
 		Description: otherProjectDescription,
 		InputSchema: otherProjectInputSchema(),
 	}, other)
+	srv.AddTool(&mcp.Tool{
+		Name:        "search",
+		Description: searchDescription,
+		InputSchema: searchInputSchema(projectRoot != ""),
+	}, search)
 	return srv
 }
 
@@ -489,6 +497,73 @@ func dispatchTodo(st *store.Store, command string, in *todoInput) (string, error
 	default:
 		return "", fmt.Errorf("Error: unknown command %s", command)
 	}
+}
+
+func searchInputSchema(hasProject bool) *jsonschema.Schema {
+	defaultScope := json.RawMessage(`"project"`)
+	if !hasProject {
+		defaultScope = json.RawMessage(`"global"`)
+	}
+	minLength := 1
+	return &jsonschema.Schema{
+		Type:     "object",
+		Required: []string{"query"},
+		Properties: map[string]*jsonschema.Schema{
+			"query": {
+				Type:        "string",
+				Description: "Literal substring to find",
+				MinLength:   &minLength,
+			},
+			"scope": {
+				Type:        "string",
+				Description: "Memory scope to search",
+				Enum:        []any{"project", "global"},
+				Default:     defaultScope,
+			},
+			"ignore_case": {
+				Type:        "boolean",
+				Description: "Match without regard to case",
+				Default:     json.RawMessage(`false`),
+			},
+		},
+	}
+}
+
+type searchInput struct {
+	Query      *string `json:"query"`
+	Scope      *string `json:"scope"`
+	IgnoreCase *bool   `json:"ignore_case"`
+}
+
+func searchHandler(st *store.Store) mcp.ToolHandler {
+	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var in searchInput
+		if len(req.Params.Arguments) > 0 {
+			if err := json.Unmarshal(req.Params.Arguments, &in); err != nil {
+				return nil, fmt.Errorf("invalid arguments: %w", err)
+			}
+		}
+		text, err := dispatchSearch(st, &in)
+		if err != nil {
+			return toolResult(err.Error(), true), nil
+		}
+		return toolResult(text, false), nil
+	}
+}
+
+func dispatchSearch(st *store.Store, in *searchInput) (string, error) {
+	query, err := requiredString(in.Query, "query", "search", true)
+	if err != nil {
+		return "", err
+	}
+	scope := "project"
+	if !st.R.HasProject() {
+		scope = "global"
+	}
+	if in.Scope != nil {
+		scope = *in.Scope
+	}
+	return st.Search(scope, query, in.IgnoreCase != nil && *in.IgnoreCase)
 }
 
 func otherProjectInputSchema() *jsonschema.Schema {

@@ -29,7 +29,7 @@ func newTestClientFor(t *testing.T, root, projectRoot string) *mcp.ClientSession
 		r.ProjectKey = resolve.Encode(projectRoot)
 	}
 	st := store.New(r)
-	srv := newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root))
+	srv := newServer(projectRoot, memoryHandler(st), todoHandler(st), planHandler(st), otherProjectHandler(root), searchHandler(st))
 
 	ctx := context.Background()
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -101,8 +101,8 @@ func TestServerInstructionsAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(list.Tools) != 4 {
-		t.Fatalf("got %d tools, want 4", len(list.Tools))
+	if len(list.Tools) != 5 {
+		t.Fatalf("got %d tools, want 5", len(list.Tools))
 	}
 	tools := make(map[string]*mcp.Tool)
 	for _, tool := range list.Tools {
@@ -327,6 +327,46 @@ func TestMissingFileTextAndInsertLine(t *testing.T) {
 			}
 			if got := resultText(t, res); got != tc.want {
 				t.Fatalf("text = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSearchTool(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct{ project, scope string }{
+		{"/work/proj", "project"},
+		{"", "global"},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			cs := newTestClientFor(t, root, tc.project)
+			path := "/memories/" + tc.scope + "/note.md"
+			mustOK(t, callTool(t, cs, map[string]any{
+				"command": "create", "path": path, "file_text": "first\nA Needle",
+			}))
+			res := callNamedTool(t, cs, "search", map[string]any{"query": "needle", "ignore_case": true})
+			want := fmt.Sprintf("Found 1 matches for \"needle\" in /memories/%s:\n%s:2: A Needle", tc.scope, path)
+			if got := resultText(t, res); res.IsError || got != want {
+				t.Fatalf("search: got %q (error=%t), want %q", got, res.IsError, want)
+			}
+			for _, tc := range []struct {
+				args map[string]any
+				want string
+			}{
+				{map[string]any{}, "Error: missing required parameter `query` for command search"},
+				{map[string]any{"query": ""}, "Error: missing required parameter `query` for command search"},
+				{map[string]any{"query": "needle", "scope": "other"}, "Error: scope must be project or global"},
+			} {
+				res := callNamedTool(t, cs, "search", tc.args)
+				if got := resultText(t, res); !res.IsError || got != tc.want {
+					t.Errorf("search(%v): got %q (error=%t), want error %q", tc.args, got, res.IsError, tc.want)
+				}
+			}
+			if tc.project == "" {
+				res := callNamedTool(t, cs, "search", map[string]any{"query": "needle", "scope": "project"})
+				if got := resultText(t, res); !res.IsError || got != vpath.ErrNoProject.Error() {
+					t.Fatalf("search project without project: got %q (error=%t)", got, res.IsError)
+				}
 			}
 		})
 	}
